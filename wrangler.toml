@@ -1,0 +1,14 @@
+name = "notify-hub"
+main = "src/index.ts"
+compatibility_date = "2026-05-06"
+workers_dev = true
+
+[vars]
+VERSION = "0.1.0"
+
+[secrets]
+required = ["BOT_TOKEN", "MASTER_SECRET", "MASTER_TOKEN"]
+
+[[kv_namespaces]]
+binding = "NOTIFY_KV"
+id = "9e20cb83ac1c431f878e62efbd5d9a40"

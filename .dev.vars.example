@@ -1,0 +1,6 @@
+# 本地 wrangler dev 使用的环境变量示例
+# 将本文件复制为 .dev.vars 后，填入你自己的真实值。
+
+BOT_TOKEN="replace_with_telegram_bot_token"
+MASTER_SECRET="replace_with_random_hmac_secret"
+MASTER_TOKEN="replace_with_random_admin_token"

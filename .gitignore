@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+coverage/
+docs/
+.dev.vars
+Thumbs.db
+新建文本文档.txt
+AGENTS.md
+API_REFERENCE.md
+

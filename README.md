@@ -1,279 +1,88 @@
 # NotifyHub
 
-基于 Cloudflare Workers 的轻量级通知网关，用于接收外部项目事件并转发到 Telegram。
-
-它适合这些场景：
-
-- CI/CD 构建失败通知
-- 部署完成/回滚告警
-- 定时任务异常提醒
-- 服务器巡检、监控脚本通知
-
-项目采用单向推送模型，不接收 Telegram webhook，也不依赖数据库；配置与路由信息存储在 Workers KV 中。
+> 基于 **Cloudflare Workers + D1 + SQLite Durable Objects** 的成熟轻量级通用通知网关，运行时零第三方依赖、全链路兼容 Cloudflare **Free Plan**，让多个外部项目 1 分钟零摩擦接入通知推送。
 
 ---
 
-## 功能特性
+## 核心特性
 
-- 支持 `POST /notify` 统一通知入口
-- 支持 Bearer Token 与 HMAC-SHA256 双鉴权模式
-- 内置 `±5` 分钟时间窗口的重放防护
-- 请求体大小限制 `10KB`
-- 基于 Workers KV 的 channel 路由
-- 按 `allowed_levels` 过滤通知等级
-- 统一 Telegram `MarkdownV2` 格式化输出
-- 结构化 JSON 日志
-- 提供 `POST /channels` 管理端点
-- 内置 Vitest 单元测试与集成测试
-
----
-
-## 技术栈
-
-- Cloudflare Workers
-- TypeScript
-- Workers KV
-- Telegram Bot API
-- Vitest
+- **零绑定直推**：管理台配好默认目标后，新项目无需提前注册 channel，带上 Key 和 `project` 即可直接推送；支持极简 JSON、`text/plain` 管道直推、消息模板与可选 URL 快捷推。
+- **插件化多渠道（Provider）**：一期内置 **Telegram（含 Supergroup Forum Topic 话题支持）** 与 **通用 Webhook（SSRF 防护 + 可选 HMAC 签名）**，架构原生可扩展飞书 / 钉钉 / 企业微信 / Bark 等渠道。
+- **智能路由与防打扰**：支持按项目（含前缀通配）、级别、标签路由与多目标扇出，支持夜间免打扰时段（Quiet Hours）及 `debug/info` 自动静音。
+- **生产级可靠性**：
+  - 修复 Telegram MarkdownV2 反斜杠转义与 4096 字符安全截断；
+  - MarkdownV2 解析报错自动降级纯文本重发，不丢告警；
+  - 基于 **SQLite Durable Objects** 实现跨节点精准限流、告警去重折叠汇总（Alarm）与失败异步重试（Alarm）。
+- **内置零依赖 Web Console（`/admin`）**：一站式管理目标、一键测通、API Key 签发/吊销、路由规则、模板、D1 投递审计日志、7 日趋势图与交互式多语言代码生成器。
+- **规范的版本号管理**：`package.json` 单一源同步 `wrangler.toml` / `src/version.ts` / `CHANGELOG.md`，所有响应自动携带 `X-NotifyHub-Version` 与 `X-API-Version`。
+- **开箱即用多语言客户端**：仓库内置零依赖单文件客户端（Python / Node.js / Go / Shell / PowerShell）。
 
 ---
 
-## 已实现接口
+## 快速导航
 
-- `GET /health`
-- `POST /notify`
-- `POST /channels`
+- **外部项目接入开发手册**：[docs/INTEGRATION_GUIDE.md](./docs/INTEGRATION_GUIDE.md)
+- **v1.0 系统架构与部署指南**：[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
+- **完整 API 接口参考**：[API_REFERENCE.md](./API_REFERENCE.md)
+- **版本更新日志**：[CHANGELOG.md](./CHANGELOG.md)
+- **多语言零依赖客户端**：
+  - Python: [clients/python/notifyhub.py](./clients/python/notifyhub.py)
+  - Node.js / TS: [clients/node/notifyhub.ts](./clients/node/notifyhub.ts)
+  - Go: [clients/go/notifyhub.go](./clients/go/notifyhub.go)
+  - Shell: [clients/shell/notify.sh](./clients/shell/notify.sh)
+  - PowerShell: [clients/powershell/Notify-Hub.ps1](./clients/powershell/Notify-Hub.ps1)
 
 ---
 
-## 快速开始
-
-## 1. 安装依赖
+## 本地快速启动
 
 ```bash
+# 1. 安装开发依赖
 npm install
-```
 
-## 2. 配置 KV 绑定
+# 2. 配置本地 Secrets（勿提交 .dev.vars）
+cp .dev.vars.example .dev.vars
 
-在 [wrangler.toml](./wrangler.toml) 中填入你的 Workers KV namespace：
+# 3. 初始化本地 D1 数据库迁移
+npm run db:migrate:local
 
-```toml
-[[kv_namespaces]]
-binding = "NOTIFY_KV"
-id = "your_kv_namespace_id"
-```
-
-如果以后使用 `wrangler dev --remote`，建议额外补上 `preview_id`。
-
-## 3. 配置本地环境变量
-
-复制 [.dev.vars.example](./.dev.vars.example) 为 `.dev.vars`：
-
-```dotenv
-BOT_TOKEN="replace_with_telegram_bot_token"
-MASTER_SECRET="replace_with_random_hmac_secret"
-MASTER_TOKEN="replace_with_random_admin_token"
-```
-
-说明：
-
-- `BOT_TOKEN`：由 BotFather 提供
-- `MASTER_SECRET`：HMAC 验签共享密钥
-- `MASTER_TOKEN`：管理接口令牌
-
-`.dev.vars` 仅用于本地开发，不要提交到 GitHub。
-
-## 4. 启动本地开发
-
-```bash
+# 4. 启动本地服务（浏览器打开 http://127.0.0.1:8787/admin）
 npm run dev
 ```
 
-默认本地地址通常为：
+---
 
-```text
-http://127.0.0.1:8787
-```
-
-健康检查：
+## 常用研发命令
 
 ```bash
-curl http://127.0.0.1:8787/health
+npm run verify           # 一键执行：版本号一致性检查 + TypeScript 类型检查 + 全量 Vitest 测试
+npm run typecheck        # TypeScript 严格类型检查
+npm test                 # 运行单元测试与集成测试（Miniflare D1 + SQLite DO）
+npm run version:check    # 检查 package.json / wrangler.toml / src/version.ts 版本一致性
+npm run version:patch    # 升级修订号并同步 CHANGELOG.md（另有 version:minor / version:major）
 ```
 
 ---
 
-## 本地验证流程
-
-由于 `/notify` 会从 KV 中读取 channel 路由，本地第一次运行时需要先写入一个 channel 配置。
-
-## 1. 创建本地 channel
-
-```powershell
-$headers = @{
-  Authorization = "Bearer 你的MASTER_TOKEN"
-  "Content-Type" = "application/json"
-}
-
-$body = @'
-{
-  "action": "upsert",
-  "channel": "deploy-prod",
-  "chat_id": "你的TelegramChatId",
-  "name": "生产部署通知",
-  "allowed_levels": ["error", "warning", "success"],
-  "token_ids": []
-}
-'@
-
-Invoke-RestMethod -Uri "http://127.0.0.1:8787/channels" -Method Post -Headers $headers -Body $body
-```
-
-## 2. 使用 HMAC 模式发送测试通知
-
-```powershell
-$secret = "你的MASTER_SECRET"
-$body = '{"channel":"deploy-prod","level":"success","title":"NotifyHub Test","message":"local wrangler dev test","metadata":{"project":"notifyhub","env":"local"}}'
-$ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-$payload = "$ts.$body"
-
-$hmac = New-Object System.Security.Cryptography.HMACSHA256
-$hmac.Key = [System.Text.Encoding]::UTF8.GetBytes($secret)
-$hashBytes = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($payload))
-$hmac.Dispose()
-
-$signature = -join ($hashBytes | ForEach-Object { $_.ToString("x2") })
-
-$headers = @{
-  "Content-Type" = "application/json"
-  "X-Timestamp" = "$ts"
-  "X-Signature-256" = "sha256=$signature"
-}
-
-Invoke-RestMethod -Uri "http://127.0.0.1:8787/notify" -Method Post -Headers $headers -Body $body
-```
-
-如果成功，Telegram 会收到测试消息。
-
----
-
-## 环境变量与 Secrets
-
-当前项目要求以下 3 个 secret：
-
-| 名称 | 必填 | 用途 |
-|---|---|---|
-| `BOT_TOKEN` | 是 | 调用 Telegram Bot API |
-| `MASTER_SECRET` | 是 | HMAC 验签密钥 |
-| `MASTER_TOKEN` | 是 | `/channels` 管理接口鉴权 |
-
-当前 [wrangler.toml](./wrangler.toml) 已配置：
-
-```toml
-[secrets]
-required = ["BOT_TOKEN", "MASTER_SECRET", "MASTER_TOKEN"]
-```
-
-本地使用 `.dev.vars`；部署到 Cloudflare 后，使用 `wrangler secret put`：
-
-```bash
-npx wrangler secret put BOT_TOKEN
-npx wrangler secret put MASTER_SECRET
-npx wrangler secret put MASTER_TOKEN
-```
-
----
-
-## Bearer 与 HMAC 选择建议
-
-- 推荐优先使用 HMAC 模式接入 CI/CD、部署流水线和脚本任务
-- Bearer Token 模式已经实现，但当前仓库尚未提供独立的 token 管理接口
-- 如果要快速接入现有项目，HMAC 是最直接的方式
-
----
-
-## 测试命令
-
-```bash
-npm run typecheck
-npm test
-```
-
-当前测试覆盖：
-
-- Bearer/HMAC 鉴权边界
-- 时间戳重放保护
-- 频率限制
-- MarkdownV2 转义
-- channel 管理与通知主链路
-
----
-
-## 部署
-
-## 1. 登录 Cloudflare
+## Cloudflare 线上部署步骤
 
 ```bash
 npx wrangler login
-npx wrangler whoami
-```
-
-## 2. 配置远端 Secrets
-
-```bash
+npx wrangler d1 create notify-hub-db      # 将返回的 database_id 填入 wrangler.toml
+npm run db:migrate:remote                 # 应用远端 D1 建表迁移
 npx wrangler secret put BOT_TOKEN
 npx wrangler secret put MASTER_SECRET
 npx wrangler secret put MASTER_TOKEN
-```
-
-## 3. 部署
-
-```bash
+npm run verify
 npx wrangler deploy
 ```
 
-注意：
-
-- 远端环境的 KV 是独立的，部署后仍需调用一次远端 `POST /channels` 初始化 channel
-- `wrangler.toml` 中的 KV namespace ID 可以提交到 GitHub，但真实 secrets 不可以
+部署完成后打开 `https://<your-worker>.workers.dev/admin`，使用 `MASTER_TOKEN` 登录并按页面引导完成默认目标绑定与首个 API Key 签发即可。
 
 ---
 
-## 项目结构
+## 安全提醒
 
-```text
-NotifyHub/
-├── src/
-│   ├── auth.ts
-│   ├── formatter.ts
-│   ├── index.ts
-│   ├── router.ts
-│   ├── telegram.ts
-│   ├── types.ts
-│   ├── validator.ts
-│   └── worker-configuration.d.ts
-├── test/
-│   ├── auth.test.ts
-│   ├── formatter.test.ts
-│   ├── integration.test.ts
-│   ├── env.d.ts
-│   └── tsconfig.json
-├── API_REFERENCE.md
-├── TECHNICAL_SPEC.md
-├── wrangler.toml
-└── README.md
-```
-
----
-
-## 安全注意事项
-
-- 不要把 `BOT_TOKEN`、`MASTER_SECRET`、`MASTER_TOKEN` 写进源码
-- 不要提交 `.dev.vars`
-- 不要把 Telegram `chat_id` 硬编码到源码中
-- HMAC 请求必须使用原始请求体参与签名
-- 建议为不同系统分配不同 channel 和不同接入凭据
-
----
-
+- 严禁在源码、测试或 Git 记录中写入真实 `BOT_TOKEN`、`MASTER_SECRET`、`MASTER_TOKEN` 或 Telegram `chat_id`。
+- 审计表 `deliveries` 仅记录元数据（绝不落盘用户消息正文、Token 明文与签名）。
+- 详细工程约束见 [AGENTS.md](./AGENTS.md)。

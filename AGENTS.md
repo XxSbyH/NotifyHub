@@ -27,6 +27,7 @@ NotifyHub/
 │   ├── version.ts              # 编译期版本常量（由 scripts/version.mjs 同步）
 │   ├── auth.ts                 # 鉴权（Bearer Key / HMAC / 可选 URL Key / Admin 防爆破）、流式体长校验
 │   ├── store.ts                # D1 强一致持久化层（Targets / Keys / Rules / Templates / Settings / Deliveries）
+│   ├── schema.ts               # D1 运行时幂等自动迁移引擎（冷启动首次请求自动初始化/升级）
 │   ├── state-do.ts             # SQLite Durable Object（精准限流 / 告警去重折叠 / 失败异步重试）
 │   ├── routing.ts              # 智能路由、多目标扇出、免打扰时段计算
 │   ├── templates.ts            # 安全纯正则 {{var|default}} 模板渲染

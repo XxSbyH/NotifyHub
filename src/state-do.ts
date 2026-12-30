@@ -1,4 +1,5 @@
 import { sendViaProvider } from "./providers/registry";
+import { ensureDatabaseSchema } from "./schema";
 import { insertDelivery } from "./store";
 import type {
   AppEnv,
@@ -424,6 +425,11 @@ export class NotifyStateDO implements DurableObject {
 
   async alarm(): Promise<void> {
     this.ensureSchema();
+    try {
+      await ensureDatabaseSchema(this.env.DB);
+    } catch {
+      // Proceed even if D1 bootstrap temporarily fails; delivery still attempts
+    }
     const now = Date.now();
 
     // 1. Process due retry jobs

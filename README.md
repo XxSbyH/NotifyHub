@@ -64,12 +64,22 @@ npm run version:patch    # 升级修订号并同步 CHANGELOG.md（另有 versio
 
 ---
 
-## Cloudflare 线上部署步骤
+## Cloudflare 自动部署（推荐）
+
+本项目内置 **D1 运行时自动迁移引擎**（[src/schema.ts](./src/schema.ts)）：冷启动首次收到请求时自动检查并初始化表结构，后续请求零开销，**无需手动执行远端迁移命令**。
+
+1. 在 Cloudflare 控制台创建 D1 数据库 `notify-hub-db`，并将 `database_id` 写入 `wrangler.toml`；
+2. 在 Cloudflare Workers 的「设置 → 构建」中关联 GitHub 仓库（分支 `main`）：
+   - **构建命令**：`npm run version:check && npm run typecheck`（可选，也可留空）
+   - **部署命令**：`npx wrangler deploy`
+3. 在 Workers「设置 → 变量和机密」中配置 `BOT_TOKEN`、`MASTER_SECRET`、`MASTER_TOKEN`；
+4. 推送代码到 `main` 自动部署完成，直接访问 `https://<你的域名>/admin` 登录使用。
+
+如需通过命令行手动部署：
 
 ```bash
 npx wrangler login
 npx wrangler d1 create notify-hub-db      # 将返回的 database_id 填入 wrangler.toml
-npm run db:migrate:remote                 # 应用远端 D1 建表迁移
 npx wrangler secret put BOT_TOKEN
 npx wrangler secret put MASTER_SECRET
 npx wrangler secret put MASTER_TOKEN

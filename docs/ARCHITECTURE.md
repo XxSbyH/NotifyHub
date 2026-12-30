@@ -104,8 +104,19 @@ npm run db:migrate:local           # 初始化本地 D1 表结构
 npm run dev                        # 启动本地 Worker（访问 http://127.0.0.1:8787/admin）
 ```
 
-### 2. 首次部署到 Cloudflare（由运维者手动执行）
+### 2. 首次部署到 Cloudflare（支持 Git 自动部署，无需手动跑迁移）
 
+本项目内置 **D1 运行时幂等自动迁移引擎**（[src/schema.ts](../src/schema.ts)）：冷启动首次收到业务/管理请求时自动初始化全部表与默认配置，后续请求零开销，因此 Cloudflare Builds 直接使用 `npx wrangler deploy` 即可开箱即用。
+
+**方式 A：Cloudflare Workers Builds 自动部署（推荐）**
+1. 在 Cloudflare 控制台创建 D1 数据库 `notify-hub-db`，并将 `database_id` 填入 `wrangler.toml`；
+2. 在 Worker「设置 → 构建」连接 GitHub 仓库（分支 `main`）：
+   - 构建命令：`npm run version:check && npm run typecheck`（可选）
+   - 部署命令：`npx wrangler deploy`
+3. 在 Worker「设置 → 变量和机密」配置 `BOT_TOKEN`、`MASTER_SECRET`、`MASTER_TOKEN`；
+4. 推送代码到 `main` 即自动上线。
+
+**方式 B：本地命令行手动部署**
 ```bash
 # 1) 登录 Cloudflare
 npx wrangler login
@@ -113,15 +124,12 @@ npx wrangler login
 # 2) 创建 D1 数据库（将输出的 database_id 填入 wrangler.toml）
 npx wrangler d1 create notify-hub-db
 
-# 3) 应用远端 D1 迁移
-npm run db:migrate:remote
-
-# 4) 配置远端 Secrets
+# 3) 配置远端 Secrets
 npx wrangler secret put BOT_TOKEN
 npx wrangler secret put MASTER_SECRET
 npx wrangler secret put MASTER_TOKEN
 
-# 5) 本地最终验证后部署（SQLite Durable Object 迁移随 deploy 自动生效）
+# 4) 本地最终验证后部署（D1 表结构与 SQLite Durable Object 均自动就绪）
 npm run verify
 npx wrangler deploy
 ```

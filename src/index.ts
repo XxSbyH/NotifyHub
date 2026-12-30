@@ -8,6 +8,7 @@ import {
 import { safeSliceCodeUnits } from "./formatter";
 import { sendViaProvider } from "./providers/registry";
 import { resolveDeliveryRoutes } from "./routing";
+import { ensureDatabaseSchema } from "./schema";
 import { checkDedupWindow, enqueueRetryJob } from "./state-do";
 import {
   createApiKey,
@@ -1884,6 +1885,7 @@ export default {
             errorBody("method_not_allowed", 405),
           );
         }
+        await ensureDatabaseSchema(env.DB);
         return handleNotify(request, env, ctx, requestId, url, startedAt);
       }
 
@@ -1912,6 +1914,7 @@ export default {
             { authMethod: "url_key" },
           );
         }
+        await ensureDatabaseSchema(env.DB);
         return handleNotify(request, env, ctx, requestId, url, startedAt, rawKey);
       }
 
@@ -1927,11 +1930,13 @@ export default {
             errorBody("method_not_allowed", 405),
           );
         }
+        await ensureDatabaseSchema(env.DB);
         return handleLegacyChannels(request, env, requestId, url.pathname, startedAt);
       }
 
       // v1 Admin API
       if (url.pathname.startsWith("/v1/admin/")) {
+        await ensureDatabaseSchema(env.DB);
         return handleAdminApi(request, env, ctx, requestId, url, startedAt);
       }
 

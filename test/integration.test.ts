@@ -1,6 +1,7 @@
 import { runDurableObjectAlarm } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetSchemaCache } from "../src/schema";
 import { APP_VERSION } from "../src/version";
 import { adminHeaders, dispatch, setupDatabase } from "./helpers";
 
@@ -731,5 +732,43 @@ describe("integration (v1.0 full lifecycle)", () => {
       }),
     );
     expect(tDel.status).toBe(200);
+  });
+
+  it("空 D1 数据库在首次请求时自动运行幂等迁移并初始化默认配置", async () => {
+    await env.DB.batch([
+      env.DB.prepare("DROP TABLE IF EXISTS deliveries"),
+      env.DB.prepare("DROP TABLE IF EXISTS discovered_projects"),
+      env.DB.prepare("DROP TABLE IF EXISTS routing_rules"),
+      env.DB.prepare("DROP TABLE IF EXISTS templates"),
+      env.DB.prepare("DROP TABLE IF EXISTS api_keys"),
+      env.DB.prepare("DROP TABLE IF EXISTS targets"),
+      env.DB.prepare("DROP TABLE IF EXISTS settings"),
+      env.DB.prepare("DROP TABLE IF EXISTS _notifyhub_migrations"),
+    ]);
+    resetSchemaCache();
+
+    // First request hits a completely blank D1 database -> auto-migrates cleanly!
+    const ovRes = await dispatch(
+      new Request("https://example.com/v1/admin/overview", { headers: adminHeaders() }),
+    );
+    expect(ovRes.status).toBe(200);
+    const ovJson = (await ovRes.json()) as { ok: boolean; counts: { targets: number } };
+    expect(ovJson.ok).toBe(true);
+    expect(ovJson.counts.targets).toBe(0);
+
+    // Default settings are seeded automatically
+    const stRes = await dispatch(
+      new Request("https://example.com/v1/admin/settings", { headers: adminHeaders() }),
+    );
+    expect(stRes.status).toBe(200);
+    const stJson = (await stRes.json()) as { settings: { rate_limit: { limit: number } } };
+    expect(stJson.settings.rate_limit.limit).toBe(60);
+
+    // Migration version recorded in _notifyhub_migrations
+    const migRow = await env.DB.prepare("SELECT version, name FROM _notifyhub_migrations").first<{
+      version: number;
+      name: string;
+    }>();
+    expect(migRow).toEqual({ version: 1, name: "0001_init_v1" });
   });
 });

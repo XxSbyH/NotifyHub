@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-30
+
+### Changed
+- 通知消息底部时间展示从 `UTC` 调整为 `UTC+8`（北京时间，`YYYY-MM-DD HH:mm:ss UTC+8`），覆盖 Telegram MarkdownV2 与纯文本降级格式。
+
+
 ## [1.1.0] - 2026-12-30
 
 ### Added

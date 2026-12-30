@@ -23,13 +23,24 @@ const METADATA_EMOJI: Record<string, string> = {
 const MARKDOWN_V2_PATTERN = /[\\_*[\]()~`>#+\-=|{}.!]/g;
 const TRUNCATION_NOTICE = "\n… (消息过长已截断)";
 
-function utcTimestamp(now: Date): string {
+const UTC8_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+function formatUtc8Timestamp(now: Date): string {
+  const shifted = new Date(now.getTime() + UTC8_OFFSET_MS);
   const pad = (value: number): string => value.toString().padStart(2, "0");
   return (
-    [now.getUTCFullYear(), pad(now.getUTCMonth() + 1), pad(now.getUTCDate())].join("-") +
+    [
+      shifted.getUTCFullYear(),
+      pad(shifted.getUTCMonth() + 1),
+      pad(shifted.getUTCDate()),
+    ].join("-") +
     " " +
-    [pad(now.getUTCHours()), pad(now.getUTCMinutes()), pad(now.getUTCSeconds())].join(":") +
-    " UTC"
+    [
+      pad(shifted.getUTCHours()),
+      pad(shifted.getUTCMinutes()),
+      pad(shifted.getUTCSeconds()),
+    ].join(":") +
+    " UTC+8"
   );
 }
 
@@ -78,7 +89,7 @@ function buildMetadataRecord(
   if (payload.tags.length > 0 && combined.tags === undefined) {
     combined.tags = payload.tags.join(", ");
   }
-  combined.time = utcTimestamp(now);
+  combined.time = formatUtc8Timestamp(now);
   return combined;
 }
 
@@ -144,7 +155,7 @@ export function formatTelegramMessage(
 
   if (bodyBudget < 64) {
     // Extremely large metadata: trim footer to keep message readable
-    const minimalFooter = `━━━━━━━━━━━━━━━━\n⏰ time: \`${utcTimestamp(now)}\``;
+    const minimalFooter = `━━━━━━━━━━━━━━━━\n⏰ time: \`${formatUtc8Timestamp(now)}\``;
     footer = minimalFooter;
     bodyBudget = Math.max(0, TELEGRAM_MAX_LENGTH - header.length - footer.length - 4);
   }
@@ -173,7 +184,7 @@ export function formatPlainTextMessage(
   let footer = footerLines.join("\n");
   let bodyBudget = TELEGRAM_MAX_LENGTH - header.length - footer.length - 4;
   if (bodyBudget < 64) {
-    footer = `----------------\n⏰ time: ${utcTimestamp(now)}`;
+    footer = `----------------\n⏰ time: ${formatUtc8Timestamp(now)}`;
     bodyBudget = Math.max(0, TELEGRAM_MAX_LENGTH - header.length - footer.length - 4);
   }
 

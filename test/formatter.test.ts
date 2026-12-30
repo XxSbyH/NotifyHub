@@ -64,7 +64,7 @@ describe("formatter & templates & admin-ui", () => {
     expect(message).toContain("🏷 project: `api-gateway`");
     expect(message).toContain("🏷 tags: `prod, ci`");
     expect(message).toContain("🔖 commit: `a3f9c12`");
-    expect(message).toContain("⏰ time: `2026-01-15 14:23:01 UTC`");
+    expect(message).toContain("⏰ time: `2026-01-15 22:23:01 UTC+8`");
   });
 
   it("超长消息严格截断至 4096 字符以内且不破坏转义与代理对", () => {
@@ -83,7 +83,7 @@ describe("formatter & templates & admin-ui", () => {
 
     expect(formatted.length).toBeLessThanOrEqual(TELEGRAM_MAX_LENGTH);
     expect(formatted).toContain("消息过长已截断");
-    expect(formatted).toContain("⏰ time: `2026-01-15 00:00:00 UTC`");
+    expect(formatted).toContain("⏰ time: `2026-01-15 08:00:00 UTC+8`");
 
     const plain = formatPlainTextMessage(
       {
@@ -94,10 +94,11 @@ describe("formatter & templates & admin-ui", () => {
         tags: [],
         metadata: {},
       },
-      new Date("2026-01-15T00:00:00.000Z"),
+      new Date("2026-01-15T18:30:05.000Z"),
     );
     expect(plain.length).toBeLessThanOrEqual(TELEGRAM_MAX_LENGTH);
     expect(plain).toContain("消息过长已截断");
+    expect(plain).toContain("⏰ time: 2026-01-16 02:30:05 UTC+8");
   });
 
   it("正确渲染模板变量与默认值", () => {

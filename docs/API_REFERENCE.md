@@ -1,7 +1,7 @@
 # NotifyHub API 参考手册（v1）
 
-> 本文档描述 NotifyHub v1.0 的完整 HTTP 接口规范（含公开推送接口、管理后台 API 与旧版兼容端点）。
-> 如需快速上手外部项目接入示例，请阅读 [docs/INTEGRATION_GUIDE.md](./docs/INTEGRATION_GUIDE.md)。
+> 本文档描述 NotifyHub v1.x 的完整 HTTP 接口规范（含公开推送接口、管理后台 API 与旧版兼容端点）。
+> 如需快速上手外部项目接入示例，请阅读 [INTEGRATION_GUIDE.md](./INTEGRATION_GUIDE.md)。
 
 ---
 
@@ -10,7 +10,7 @@
 - **请求体上限**：`10 KB`（流式检查，超限返回 `413 payload_too_large`）
 - **通用响应头**：
   - `X-Request-Id`: 请求唯一 UUID
-  - `X-NotifyHub-Version`: 服务端语义化版本号（如 `1.0.0`）
+  - `X-NotifyHub-Version`: 服务端语义化版本号（如 `1.1.1`）
   - `X-API-Version`: API 契约版本（`v1`）
   - `Cache-Control: no-store`
 - **错误响应格式**：`{ "ok": false, "error": "<error_code>", "code": <http_status> }`
@@ -26,9 +26,9 @@
 ```json
 {
   "status": "ok",
-  "version": "1.0.0",
+  "version": "1.1.1",
   "api_version": "v1",
-  "schema_version": 1
+  "schema_version": 2
 }
 ```
 
@@ -40,7 +40,7 @@
 
 - **鉴权**：`Authorization: Bearer <API_KEY>` 或 `X-Timestamp` + `X-Signature-256`（HMAC-SHA256）
 - **Content-Type**：`application/json` 或 `text/plain`（管道模式，参数通过 URL Query 传递：`project` / `target` / `level` / `title` / `tags` / `silent` / `dedup_key` / `dedup_ttl` / `template`）
-- **JSON 字段**：见 [docs/INTEGRATION_GUIDE.md](./docs/INTEGRATION_GUIDE.md) 第三章。
+- **JSON 字段**：见 [INTEGRATION_GUIDE.md](./INTEGRATION_GUIDE.md) 第三章。
 - **成功响应**：
   - 单目标直接发送：`200 { "ok": true, "message_id": 12345, "target": "default", "provider": "telegram", "fallback_plain": false, "deliveries": [...] }`
   - 命中等级过滤：`200 { "ok": true, "filtered": true, "target": "...", "deliveries": [...] }`

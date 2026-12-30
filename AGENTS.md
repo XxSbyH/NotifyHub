@@ -10,7 +10,7 @@
 
 **技术栈**：Cloudflare Workers · TypeScript (`strict: true`) · Cloudflare D1 · SQLite-backed Durable Objects · Web Platform API
 
-**权威架构文档**：参见 `docs/ARCHITECTURE.md`（外部接入指南参见 `docs/INTEGRATION_GUIDE.md`，历史 v0.1 规范 `TECHNICAL_SPEC.md` 保持只读归档）
+**权威架构文档**：参见 `docs/ARCHITECTURE.md`（外部接入指南参见 `docs/INTEGRATION_GUIDE.md`，API 契约参见 `docs/API_REFERENCE.md`，历史 v0.1 规范 `TECHNICAL_SPEC.md` 保持只读归档）
 
 ---
 
@@ -42,7 +42,7 @@ NotifyHub/
 │   ├── types.ts                # 纯 TypeScript 类型定义
 │   └── worker-configuration.d.ts
 ├── clients/                    # 零依赖多语言客户端（Python / Node / Go / Shell / PowerShell）
-├── docs/                       # 正式入库的接入文档与架构文档
+├── docs/                       # 正式入库的接入文档、API 契约与架构文档
 ├── test/                       # Vitest 单元测试与 Miniflare 集成测试
 ├── CHANGELOG.md
 ├── wrangler.toml

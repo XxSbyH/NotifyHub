@@ -5,7 +5,7 @@
 - **对照依据**：
   - `implementation_plan.md`（v0.2.0 成熟化重构方案）
   - [AGENTS.md](../AGENTS.md)（工程规范与安全红线）
-  - [docs/ARCHITECTURE.md](./ARCHITECTURE.md) / [docs/INTEGRATION_GUIDE.md](./INTEGRATION_GUIDE.md) / [API_REFERENCE.md](../API_REFERENCE.md)
+  - [docs/ARCHITECTURE.md](./ARCHITECTURE.md) / [docs/INTEGRATION_GUIDE.md](./INTEGRATION_GUIDE.md) / [docs/API_REFERENCE.md](./API_REFERENCE.md)
 - **自动化验证结果**：`npm run verify` 通过（`version:check` `v1.0.0`、`tsc --noEmit`、`vitest run` 5 个套件 27/27 用例通过）；全仓库源码与文档 UTF-8 无 BOM（0 个 BOM 文件）；[TECHNICAL_SPEC.md](../TECHNICAL_SPEC.md) 保持只读未修改。
 
 ---

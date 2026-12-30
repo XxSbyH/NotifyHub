@@ -23,7 +23,7 @@
 
 - **外部项目接入开发手册**：[docs/INTEGRATION_GUIDE.md](./docs/INTEGRATION_GUIDE.md)
 - **v1.0 系统架构与部署指南**：[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
-- **完整 API 接口参考**：[API_REFERENCE.md](./API_REFERENCE.md)
+- **完整 API 接口参考**：[docs/API_REFERENCE.md](./docs/API_REFERENCE.md)
 - **版本更新日志**：[CHANGELOG.md](./CHANGELOG.md)
 - **多语言零依赖客户端**：
   - Python: [clients/python/notifyhub.py](./clients/python/notifyhub.py)

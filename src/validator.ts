@@ -913,3 +913,130 @@ export function parseDeliveryQuery(url: URL): Result<DeliveryQuery> {
     },
   };
 }
+
+const USERNAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$/;
+
+function isStrongPassword(password: string): boolean {
+  if (password.length < 8 || password.length > 128) {
+    return false;
+  }
+  return /[A-Za-z]/.test(password) && /\d/.test(password);
+}
+
+export function validateAdminSetupInput(
+  input: unknown,
+): Result<{ username: string; password: string; setupToken: string }> {
+  if (!isRecord(input)) {
+    return fail("invalid_json");
+  }
+  const { username, password, setup_token } = input;
+  if (typeof username !== "string" || !USERNAME_PATTERN.test(username.trim())) {
+    return fail("invalid_username");
+  }
+  if (typeof password !== "string" || !isStrongPassword(password)) {
+    return fail("weak_password");
+  }
+  if (typeof setup_token !== "string" || setup_token.trim().length === 0) {
+    return fail("invalid_setup_token");
+  }
+  return {
+    ok: true,
+    value: {
+      username: username.trim(),
+      password,
+      setupToken: setup_token.trim(),
+    },
+  };
+}
+
+export function validateAdminLoginInput(
+  input: unknown,
+): Result<{ username: string; password: string; remember: boolean }> {
+  if (!isRecord(input)) {
+    return fail("invalid_json");
+  }
+  const { username, password, remember } = input;
+  if (typeof username !== "string" || username.trim().length === 0 || username.length > 64) {
+    return fail("invalid_credentials", 401);
+  }
+  if (typeof password !== "string" || password.length === 0 || password.length > 128) {
+    return fail("invalid_credentials", 401);
+  }
+  if (remember !== undefined && typeof remember !== "boolean") {
+    return fail("invalid_remember");
+  }
+  return {
+    ok: true,
+    value: {
+      username: username.trim(),
+      password,
+      remember: remember ?? true,
+    },
+  };
+}
+
+export function validateAdminPasswordChangeInput(
+  input: unknown,
+): Result<{ currentPassword?: string; newPassword: string; newUsername?: string }> {
+  if (!isRecord(input)) {
+    return fail("invalid_json");
+  }
+  const { current_password, new_password, new_username } = input;
+  if (current_password !== undefined && typeof current_password !== "string") {
+    return fail("invalid_current_password");
+  }
+  if (typeof new_password !== "string" || !isStrongPassword(new_password)) {
+    return fail("weak_password");
+  }
+  if (
+    new_username !== undefined &&
+    new_username !== "" &&
+    (typeof new_username !== "string" || !USERNAME_PATTERN.test(new_username.trim()))
+  ) {
+    return fail("invalid_username");
+  }
+  return {
+    ok: true,
+    value: {
+      currentPassword: typeof current_password === "string" ? current_password : undefined,
+      newPassword: new_password,
+      newUsername:
+        typeof new_username === "string" && new_username.trim().length > 0
+          ? new_username.trim()
+          : undefined,
+    },
+  };
+}
+
+export function validateAdminResetPasswordInput(
+  input: unknown,
+): Result<{ masterToken: string; newPassword: string; newUsername?: string }> {
+  if (!isRecord(input)) {
+    return fail("invalid_json");
+  }
+  const { master_token, new_password, new_username } = input;
+  if (typeof master_token !== "string" || master_token.trim().length === 0) {
+    return fail("invalid_master_token", 401);
+  }
+  if (typeof new_password !== "string" || !isStrongPassword(new_password)) {
+    return fail("weak_password");
+  }
+  if (
+    new_username !== undefined &&
+    new_username !== "" &&
+    (typeof new_username !== "string" || !USERNAME_PATTERN.test(new_username.trim()))
+  ) {
+    return fail("invalid_username");
+  }
+  return {
+    ok: true,
+    value: {
+      masterToken: master_token.trim(),
+      newPassword: new_password,
+      newUsername:
+        typeof new_username === "string" && new_username.trim().length > 0
+          ? new_username.trim()
+          : undefined,
+    },
+  };
+}

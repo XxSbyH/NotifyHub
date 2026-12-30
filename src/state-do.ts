@@ -410,6 +410,12 @@ export class NotifyStateDO implements DurableObject {
       return Response.json(this.handleRateLimitCheck(body));
     }
 
+    if (request.method === "POST" && url.pathname === "/rate-limit/reset") {
+      const body = (await request.json()) as { bucketKey: string };
+      this.state.storage.sql.exec("DELETE FROM rate_buckets WHERE bucket_key = ?", body.bucketKey);
+      return Response.json({ reset: true });
+    }
+
     if (request.method === "POST" && url.pathname === "/dedup/check") {
       const body = (await request.json()) as DedupCheckRequest;
       return Response.json(await this.handleDedupCheck(body));
@@ -543,6 +549,19 @@ export async function checkRateLimit(
       remaining: limit,
       resetAt: Date.now() + windowSeconds * 1000,
     };
+  }
+}
+
+export async function resetRateLimit(env: AppEnv, bucketKey: string): Promise<void> {
+  try {
+    const stub = getShardStub(env, `rl:${bucketKey}`);
+    await stub.fetch("https://state.internal/rate-limit/reset", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ bucketKey }),
+    });
+  } catch {
+    // Best-effort reset
   }
 }
 

@@ -366,6 +366,34 @@ export interface ChannelDeleteCommand {
 
 export type LegacyChannelCommand = ChannelUpsertCommand | ChannelDeleteCommand;
 
+export interface AdminUserRecord {
+  id: 1;
+  username: string;
+  password_hash: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AdminSessionRecord {
+  id: string;
+  token_hash: string;
+  username: string;
+  ip_address?: string;
+  user_agent?: string;
+  expires_at: number;
+  created_at: number;
+}
+
+export interface PublicAdminSessionRecord {
+  id: string;
+  username: string;
+  ip_address?: string;
+  user_agent?: string;
+  expires_at: number;
+  created_at: number;
+  is_current?: boolean;
+}
+
 export interface RequestLogContext {
   requestId: string;
   path: string;

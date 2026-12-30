@@ -1,4 +1,6 @@
 import type {
+  AdminSessionRecord,
+  AdminUserRecord,
   ApiKeyCreateInput,
   ApiKeyRecord,
   ApiKeyUpdateInput,
@@ -11,6 +13,7 @@ import type {
   NotifyLevel,
   OverviewStats,
   ProviderType,
+  PublicAdminSessionRecord,
   PublicApiKeyRecord,
   Result,
   RoutingRuleInput,
@@ -1218,5 +1221,247 @@ export async function getOverviewStats(
     };
   } catch {
     return fail("db_read_failed", 500);
+  }
+}
+
+// ==================== Single-Admin Account & Sessions ====================
+
+interface AdminUserRow {
+  id: number;
+  username: string;
+  password_hash: string;
+  created_at: number;
+  updated_at: number;
+}
+
+interface AdminSessionRow {
+  id: string;
+  token_hash: string;
+  username: string;
+  ip_address: string | null;
+  user_agent: string | null;
+  expires_at: number;
+  created_at: number;
+}
+
+function mapAdminSessionRow(row: AdminSessionRow): AdminSessionRecord {
+  return {
+    id: row.id,
+    token_hash: row.token_hash,
+    username: row.username,
+    ip_address: row.ip_address ?? undefined,
+    user_agent: row.user_agent ?? undefined,
+    expires_at: row.expires_at,
+    created_at: row.created_at,
+  };
+}
+
+export async function getAdminUser(db: D1Database): Promise<Result<AdminUserRecord | null>> {
+  try {
+    const row = await db
+      .prepare("SELECT id, username, password_hash, created_at, updated_at FROM admin_users WHERE id = 1")
+      .first<AdminUserRow>();
+    if (!row) {
+      return { ok: true, value: null };
+    }
+    return {
+      ok: true,
+      value: {
+        id: 1,
+        username: row.username,
+        password_hash: row.password_hash,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+      },
+    };
+  } catch {
+    return fail("db_read_failed", 500);
+  }
+}
+
+export async function createSingleAdminUser(
+  db: D1Database,
+  username: string,
+  passwordHash: string,
+): Promise<Result<AdminUserRecord>> {
+  try {
+    const now = Date.now();
+    const res = await db
+      .prepare(
+        `INSERT OR IGNORE INTO admin_users (id, username, password_hash, created_at, updated_at)
+         VALUES (1, ?, ?, ?, ?)`,
+      )
+      .bind(username, passwordHash, now, now)
+      .run();
+
+    if ((res.meta.changes ?? 0) === 0) {
+      return fail("admin_already_initialized", 409);
+    }
+
+    return {
+      ok: true,
+      value: {
+        id: 1,
+        username,
+        password_hash: passwordHash,
+        created_at: now,
+        updated_at: now,
+      },
+    };
+  } catch {
+    return fail("db_write_failed", 500);
+  }
+}
+
+export async function updateSingleAdminCredentials(
+  db: D1Database,
+  username: string,
+  passwordHash: string,
+): Promise<Result<AdminUserRecord | null>> {
+  try {
+    const now = Date.now();
+    const existing = await getAdminUser(db);
+    if (!existing.ok) {
+      return existing;
+    }
+    if (existing.value === null) {
+      return { ok: true, value: null };
+    }
+
+    await db
+      .prepare("UPDATE admin_users SET username = ?, password_hash = ?, updated_at = ? WHERE id = 1")
+      .bind(username, passwordHash, now)
+      .run();
+
+    return {
+      ok: true,
+      value: {
+        id: 1,
+        username,
+        password_hash: passwordHash,
+        created_at: existing.value.created_at,
+        updated_at: now,
+      },
+    };
+  } catch {
+    return fail("db_write_failed", 500);
+  }
+}
+
+export async function createAdminSession(
+  db: D1Database,
+  input: {
+    tokenHash: string;
+    username: string;
+    ipAddress?: string;
+    userAgent?: string;
+    ttlSeconds: number;
+  },
+): Promise<Result<AdminSessionRecord>> {
+  try {
+    const now = Date.now();
+    const id = `ses_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const expiresAt = now + input.ttlSeconds * 1000;
+    const ua = input.userAgent ? input.userAgent.slice(0, 200) : null;
+
+    await db.batch([
+      db.prepare("DELETE FROM admin_sessions WHERE expires_at <= ?").bind(now),
+      db
+        .prepare(
+          `INSERT INTO admin_sessions (id, token_hash, username, ip_address, user_agent, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(id, input.tokenHash, input.username, input.ipAddress ?? null, ua, expiresAt, now),
+    ]);
+
+    return {
+      ok: true,
+      value: {
+        id,
+        token_hash: input.tokenHash,
+        username: input.username,
+        ip_address: input.ipAddress,
+        user_agent: ua ?? undefined,
+        expires_at: expiresAt,
+        created_at: now,
+      },
+    };
+  } catch {
+    return fail("db_write_failed", 500);
+  }
+}
+
+export async function getAdminSessionByHash(
+  db: D1Database,
+  tokenHash: string,
+): Promise<Result<AdminSessionRecord | null>> {
+  try {
+    const now = Date.now();
+    const row = await db
+      .prepare("SELECT * FROM admin_sessions WHERE token_hash = ? AND expires_at > ?")
+      .bind(tokenHash, now)
+      .first<AdminSessionRow>();
+    return { ok: true, value: row ? mapAdminSessionRow(row) : null };
+  } catch {
+    return fail("db_read_failed", 500);
+  }
+}
+
+export async function listAdminSessions(
+  db: D1Database,
+  currentSessionId?: string,
+): Promise<Result<PublicAdminSessionRecord[]>> {
+  try {
+    const now = Date.now();
+    const res = await db
+      .prepare("SELECT * FROM admin_sessions WHERE expires_at > ? ORDER BY created_at DESC LIMIT 50")
+      .bind(now)
+      .all<AdminSessionRow>();
+
+    return {
+      ok: true,
+      value: res.results.map((r) => ({
+        id: r.id,
+        username: r.username,
+        ip_address: r.ip_address ?? undefined,
+        user_agent: r.user_agent ?? undefined,
+        expires_at: r.expires_at,
+        created_at: r.created_at,
+        is_current: currentSessionId !== undefined && r.id === currentSessionId,
+      })),
+    };
+  } catch {
+    return fail("db_read_failed", 500);
+  }
+}
+
+export async function deleteAdminSessionByHash(db: D1Database, tokenHash: string): Promise<void> {
+  try {
+    await db.prepare("DELETE FROM admin_sessions WHERE token_hash = ?").bind(tokenHash).run();
+  } catch {
+    // Best-effort logout
+  }
+}
+
+export async function deleteAdminSessionById(db: D1Database, id: string): Promise<Result<boolean>> {
+  try {
+    const res = await db.prepare("DELETE FROM admin_sessions WHERE id = ?").bind(id).run();
+    return { ok: true, value: (res.meta.changes ?? 0) > 0 };
+  } catch {
+    return fail("db_write_failed", 500);
+  }
+}
+
+export async function deleteAllAdminSessions(
+  db: D1Database,
+  exceptSessionId?: string,
+): Promise<Result<number>> {
+  try {
+    const res = exceptSessionId
+      ? await db.prepare("DELETE FROM admin_sessions WHERE id != ?").bind(exceptSessionId).run()
+      : await db.prepare("DELETE FROM admin_sessions").run();
+    return { ok: true, value: res.meta.changes ?? 0 };
+  } catch {
+    return fail("db_write_failed", 500);
   }
 }

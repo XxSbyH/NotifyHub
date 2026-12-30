@@ -9,6 +9,8 @@ import worker from "../src/index";
 export async function setupDatabase(): Promise<void> {
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM admin_sessions"),
+    env.DB.prepare("DELETE FROM admin_users"),
     env.DB.prepare("DELETE FROM deliveries"),
     env.DB.prepare("DELETE FROM discovered_projects"),
     env.DB.prepare("DELETE FROM routing_rules"),

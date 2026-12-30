@@ -112,6 +112,30 @@ const RUNTIME_MIGRATIONS: readonly RuntimeMigration[] = [
         ('dedup_policy', '{"emit_summary":true}', 0)`,
     ],
   },
+  {
+    version: 2,
+    name: "0002_admin_auth",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS admin_users (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        username TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS admin_sessions (
+        id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        username TEXT NOT NULL,
+        ip_address TEXT,
+        user_agent TEXT,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires
+        ON admin_sessions(expires_at)`,
+    ],
+  },
 ];
 
 let initializedDb: D1Database | null = null;

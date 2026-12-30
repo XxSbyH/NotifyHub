@@ -87,7 +87,7 @@ npm run verify
 npx wrangler deploy
 ```
 
-部署完成后打开 `https://<your-worker>.workers.dev/admin`，使用 `MASTER_TOKEN` 登录并按页面引导完成默认目标绑定与首个 API Key 签发即可。
+部署完成后打开 `https://<your-worker>.workers.dev/admin`：首次访问时使用 `MASTER_TOKEN` 完成一次性安全校验并创建唯一的管理员账号与密码，之后日常仅需使用**账号 + 密码**登录（内置 HttpOnly 安全会话与 DO 防爆破保护）。
 
 ---
 

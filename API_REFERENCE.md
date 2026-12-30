@@ -55,9 +55,19 @@ URL 快捷推送（**仅当对应 API Key 显式开启 `allow_url_push: true` �
 
 ---
 
-## 3. 管理端点（均需 `Authorization: Bearer <MASTER_TOKEN>`）
+## 3. 管理端点（支持单管理员 HttpOnly Session Cookie 或 `Authorization: Bearer <MASTER_TOKEN>`）
 
-> 管理员鉴权严格校验独立 `MASTER_TOKEN`（不接受 `MASTER_SECRET`），并内置基于 Durable Object 的 IP 防爆破限流（5 分钟内失败 20 次触发 `429`）。
+> 浏览器管理台通过账号密码登录签发 `nh_session` (`HttpOnly; SameSite=Strict; Secure`) Cookie，所有非 GET 写操作需携带 `X-NotifyHub-CSRF: 1` 请求头防 CSRF；自动化脚本仍可继续使用 `Authorization: Bearer <MASTER_TOKEN>`（绝不回退 `MASTER_SECRET`）。
+> 登录接口内置双维 DO 防爆破（单 IP 15 分钟最多 5 次失败、全网 15 分钟最多 15 次失败，超限返回 `429` + `Retry-After`）。
+
+### 3.0 单管理员账号认证与会话管理
+- `GET /v1/admin/auth/status`：返回初始化与当前登录态 `{ initialized, authenticated, username? }`（未登录不暴露用户名）。
+- `POST /v1/admin/auth/setup`：首次初始化唯一管理员（`username`, `password`, `setup_token = MASTER_TOKEN`），重复调用返回 `409`。
+- `POST /v1/admin/auth/login`：账号密码登录（`username`, `password`, `remember?`），PBKDF2-SHA256 (100,000 迭代) 校验并下发 HttpOnly Cookie。
+- `POST /v1/admin/auth/logout`：销毁服务端会话并清除 Cookie。
+- `POST /v1/admin/auth/reset-password`：凭 `master_token` 重设遗忘密码并吊销全部旧会话。
+- `POST /v1/admin/auth/password`（需鉴权）：验证当前密码后更新用户名/密码并吊销其他设备会话。
+- `GET /v1/admin/sessions` / `DELETE /v1/admin/sessions` / `DELETE /v1/admin/sessions/:id`（需鉴权）：查询与踢出活跃会话。
 
 ### 3.1 概览统计
 - `GET /v1/admin/overview`：返回版本、组件状态、实体计数、24h 投递指标与近 7 日趋势数组。

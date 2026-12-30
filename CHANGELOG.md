@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-30
+
+### Added
+- **单管理员账号密码认证体系**：新增 D1 迁移 `migrations/0002_admin_auth.sql` 及运行时自动迁移 v2（`admin_users` 单管理员硬约束 + `admin_sessions` 服务端会话表），彻底告别前端直接输入 `MASTER_TOKEN` 登录。
+- **首次安全初始化与密码找回**：首次访问 `/admin` 自动引导创建唯一管理员（需一次性验证 `MASTER_TOKEN` 防止陌生人抢注）；支持后台修改账号密码、查看并注销活跃设备会话，以及通过 `MASTER_TOKEN` 安全重设遗忘密码。
+- **全新现代极简 Web Console UI**：重构 `/admin` 控制台视觉与交互，新增暗黑/明亮双主题切换、精细线性 SVG 图标、弹窗式新建与编辑（Targets / Keys / Rules / Templates）、模板实时渲染预览与账号安全中心。
+
+### Security
+- 采用 Web Crypto **PBKDF2-SHA256（100,000 次迭代 + 16 字节随机 Salt）** 慢哈希存储密码，并加入未知用户名恒定时间虚拟计算防枚举。
+- 浏览器会话改用 **`HttpOnly; SameSite=Strict; Secure` Cookie**，写接口强制校验 `X-NotifyHub-CSRF: 1` 防 CSRF。
+- 强化基于 SQLite Durable Object 的**双维防爆破**：单 IP 15 分钟内失败 5 次自动锁定，全网累计失败 15 次触发全局冷却，返回 `429` 与 `Retry-After` 倒计时，登录成功自动清零 IP 失败计数。
+
+
 ## [1.0.0] - 2026-12-30
 
 ### Added

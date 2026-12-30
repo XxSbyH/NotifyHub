@@ -2,7 +2,7 @@ import { runDurableObjectAlarm } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetSchemaCache } from "../src/schema";
-import { APP_VERSION } from "../src/version";
+import { APP_VERSION, SCHEMA_VERSION } from "../src/version";
 import { adminHeaders, dispatch, setupDatabase } from "./helpers";
 
 function mockTelegramSuccess(messageId = 42): Response {
@@ -31,7 +31,7 @@ describe("integration (v1.0 full lifecycle)", () => {
       status: "ok",
       version: APP_VERSION,
       api_version: "v1",
-      schema_version: 1,
+      schema_version: SCHEMA_VERSION,
     });
   });
 
@@ -42,7 +42,7 @@ describe("integration (v1.0 full lifecycle)", () => {
     expect(res.headers.get("x-frame-options")).toBe("DENY");
     expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
     const html = await res.text();
-    expect(html).toContain("NotifyHub Console");
+    expect(html).toContain("NotifyHub");
     expect(html).not.toContain(env.MASTER_TOKEN);
     expect(html).not.toContain(env.BOT_TOKEN);
   });
@@ -736,6 +736,8 @@ describe("integration (v1.0 full lifecycle)", () => {
 
   it("空 D1 数据库在首次请求时自动运行幂等迁移并初始化默认配置", async () => {
     await env.DB.batch([
+      env.DB.prepare("DROP TABLE IF EXISTS admin_sessions"),
+      env.DB.prepare("DROP TABLE IF EXISTS admin_users"),
       env.DB.prepare("DROP TABLE IF EXISTS deliveries"),
       env.DB.prepare("DROP TABLE IF EXISTS discovered_projects"),
       env.DB.prepare("DROP TABLE IF EXISTS routing_rules"),
@@ -764,11 +766,13 @@ describe("integration (v1.0 full lifecycle)", () => {
     const stJson = (await stRes.json()) as { settings: { rate_limit: { limit: number } } };
     expect(stJson.settings.rate_limit.limit).toBe(60);
 
-    // Migration version recorded in _notifyhub_migrations
-    const migRow = await env.DB.prepare("SELECT version, name FROM _notifyhub_migrations").first<{
-      version: number;
-      name: string;
-    }>();
-    expect(migRow).toEqual({ version: 1, name: "0001_init_v1" });
+    // Migration versions recorded in _notifyhub_migrations
+    const migRows = await env.DB.prepare(
+      "SELECT version, name FROM _notifyhub_migrations ORDER BY version ASC",
+    ).all<{ version: number; name: string }>();
+    expect(migRows.results).toEqual([
+      { version: 1, name: "0001_init_v1" },
+      { version: 2, name: "0002_admin_auth" },
+    ]);
   });
 });

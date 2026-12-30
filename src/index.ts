@@ -1,9 +1,27 @@
 import { renderAdminUiHtml } from "./admin-ui";
 import {
+  ADMIN_CSRF_HEADER,
+  ADMIN_SESSION_COOKIE,
+  SESSION_TTL_REMEMBER_SECONDS,
+  SESSION_TTL_SHORT_SECONDS,
   authenticateNotifyRequest,
+  buildClearSessionCookie,
+  buildSessionCookie,
+  checkLoginBruteForce,
+  clearLoginFailures,
   generateApiKeyMaterial,
+  generateSessionMaterial,
+  hashPassword,
+  hashSha256Hex,
+  parseCookieValue,
   readBoundedBody,
+  recordLoginFailure,
+  requestIp,
+  runDummyPasswordCheck,
+  timingSafeEqual,
   verifyAdminRequest,
+  verifyAdminSessionCookie,
+  verifyPassword,
 } from "./auth";
 import { safeSliceCodeUnits } from "./formatter";
 import { sendViaProvider } from "./providers/registry";
@@ -11,17 +29,24 @@ import { resolveDeliveryRoutes } from "./routing";
 import { ensureDatabaseSchema } from "./schema";
 import { checkDedupWindow, enqueueRetryJob } from "./state-do";
 import {
+  createAdminSession,
   createApiKey,
   createRoutingRule,
+  createSingleAdminUser,
+  deleteAdminSessionByHash,
+  deleteAdminSessionById,
+  deleteAllAdminSessions,
   deleteApiKey,
   deleteRoutingRule,
   deleteTarget,
   deleteTemplate,
+  getAdminUser,
   getOverviewStats,
   getSystemSettings,
   getTargetBySlug,
   getTemplateBySlug,
   insertDelivery,
+  listAdminSessions,
   listApiKeys,
   listDiscoveredProjects,
   listRoutingRules,
@@ -32,6 +57,7 @@ import {
   sanitizeTargetForAdmin,
   updateApiKey,
   updateRoutingRule,
+  updateSingleAdminCredentials,
   updateSystemSettings,
   upsertTarget,
   upsertTemplate,
@@ -52,6 +78,10 @@ import type {
 import {
   isValidProject,
   parseDeliveryQuery,
+  validateAdminLoginInput,
+  validateAdminPasswordChangeInput,
+  validateAdminResetPasswordInput,
+  validateAdminSetupInput,
   validateApiKeyCreateInput,
   validateApiKeyUpdateInput,
   validateLegacyChannelCommand,
@@ -83,6 +113,7 @@ function jsonResponse(
   status: number,
   requestId: string,
   env: AppEnv,
+  extraHeaders: Record<string, string> = {},
 ): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -90,6 +121,7 @@ function jsonResponse(
       ...commonHeaders(requestId, env),
       "content-type": "application/json; charset=UTF-8",
       "cache-control": "no-store",
+      ...extraHeaders,
     },
   });
 }
@@ -176,6 +208,7 @@ function responseWithLog(
     project?: string;
     level?: NotifyLevel;
     authMethod?: AuthMethod | "admin";
+    extraHeaders?: Record<string, string>;
   } = {},
 ): Response {
   logRequest({
@@ -189,7 +222,7 @@ function responseWithLog(
     authMethod: details.authMethod,
   });
 
-  return jsonResponse(body, status, requestId, env);
+  return jsonResponse(body, status, requestId, env, details.extraHeaders);
 }
 
 function isJsonContentType(request: Request): boolean {
@@ -846,6 +879,589 @@ async function handleLegacyChannels(
   );
 }
 
+async function handlePublicAdminAuth(
+  request: Request,
+  env: AppEnv,
+  requestId: string,
+  url: URL,
+  subPath: string,
+  startedAt: number,
+): Promise<Response | null> {
+  const path = url.pathname;
+  const method = request.method;
+  const isHttps = url.protocol === "https:";
+  const ip = requestIp(request);
+
+  // GET /v1/admin/auth/status
+  if (subPath === "/auth/status" && method === "GET") {
+    const userRes = await getAdminUser(env.DB);
+    if (!userRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        userRes.code,
+        startedAt,
+        errorBody(userRes.error, userRes.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    const initialized = userRes.value !== null;
+    const sessionRes = await verifyAdminSessionCookie(request, env, false);
+    if (sessionRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        {
+          ok: true,
+          initialized,
+          authenticated: true,
+          username: sessionRes.value.username,
+          auth_type: "session",
+        },
+        { authMethod: "admin" },
+      );
+    }
+
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      {
+        ok: true,
+        initialized,
+        authenticated: false,
+      },
+      { authMethod: "admin" },
+    );
+  }
+
+  // POST /v1/admin/auth/setup (first-run single-admin registration gated by MASTER_TOKEN)
+  if (subPath === "/auth/setup" && method === "POST") {
+    if (!env.MASTER_TOKEN || env.MASTER_TOKEN.length === 0) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        500,
+        startedAt,
+        errorBody("admin_not_configured", 500),
+        { authMethod: "admin" },
+      );
+    }
+
+    const bf = await checkLoginBruteForce(env, ip);
+    if (!bf.allowed) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        429,
+        startedAt,
+        {
+          ok: false,
+          error: "too_many_login_attempts",
+          code: 429,
+          retry_after_seconds: bf.retryAfterSeconds,
+        },
+        {
+          authMethod: "admin",
+          extraHeaders: { "retry-after": String(bf.retryAfterSeconds) },
+        },
+      );
+    }
+
+    const parsed = await readAndParseAdminJson(request);
+    if (!parsed.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        parsed.code,
+        startedAt,
+        errorBody(parsed.error, parsed.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    const valid = validateAdminSetupInput(parsed.value);
+    if (!valid.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        valid.code,
+        startedAt,
+        errorBody(valid.error, valid.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    if (!timingSafeEqual(valid.value.setupToken, env.MASTER_TOKEN)) {
+      const failStatus = await recordLoginFailure(env, ip);
+      if (failStatus.remainingAttempts <= 0) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          429,
+          startedAt,
+          {
+            ok: false,
+            error: "too_many_login_attempts",
+            code: 429,
+            retry_after_seconds: failStatus.retryAfterSeconds,
+          },
+          {
+            authMethod: "admin",
+            extraHeaders: { "retry-after": String(failStatus.retryAfterSeconds) },
+          },
+        );
+      }
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        401,
+        startedAt,
+        {
+          ok: false,
+          error: "invalid_setup_token",
+          code: 401,
+          remaining_attempts: failStatus.remainingAttempts,
+        },
+        { authMethod: "admin" },
+      );
+    }
+
+    const passwordHash = await hashPassword(valid.value.password);
+    const created = await createSingleAdminUser(env.DB, valid.value.username, passwordHash);
+    if (!created.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        created.code,
+        startedAt,
+        errorBody(created.error, created.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    await clearLoginFailures(env, ip);
+    const sessionMat = await generateSessionMaterial();
+    const sessionRes = await createAdminSession(env.DB, {
+      tokenHash: sessionMat.hash,
+      username: created.value.username,
+      ipAddress: ip,
+      userAgent: request.headers.get("User-Agent") ?? undefined,
+      ttlSeconds: SESSION_TTL_REMEMBER_SECONDS,
+    });
+    if (!sessionRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        sessionRes.code,
+        startedAt,
+        errorBody(sessionRes.error, sessionRes.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      201,
+      startedAt,
+      { ok: true, username: created.value.username },
+      {
+        authMethod: "admin",
+        extraHeaders: {
+          "set-cookie": buildSessionCookie(
+            sessionMat.token,
+            SESSION_TTL_REMEMBER_SECONDS,
+            isHttps,
+          ),
+        },
+      },
+    );
+  }
+
+  // POST /v1/admin/auth/login (username + password + dual-layer DO anti-brute-force)
+  if (subPath === "/auth/login" && method === "POST") {
+    const bf = await checkLoginBruteForce(env, ip);
+    if (!bf.allowed) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        429,
+        startedAt,
+        {
+          ok: false,
+          error: "too_many_login_attempts",
+          code: 429,
+          retry_after_seconds: bf.retryAfterSeconds,
+        },
+        {
+          authMethod: "admin",
+          extraHeaders: { "retry-after": String(bf.retryAfterSeconds) },
+        },
+      );
+    }
+
+    const parsed = await readAndParseAdminJson(request);
+    if (!parsed.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        parsed.code,
+        startedAt,
+        errorBody(parsed.error, parsed.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    const valid = validateAdminLoginInput(parsed.value);
+    if (!valid.ok) {
+      const failStatus = await recordLoginFailure(env, ip);
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        failStatus.remainingAttempts <= 0 ? 429 : 401,
+        startedAt,
+        failStatus.remainingAttempts <= 0
+          ? {
+              ok: false,
+              error: "too_many_login_attempts",
+              code: 429,
+              retry_after_seconds: failStatus.retryAfterSeconds,
+            }
+          : {
+              ok: false,
+              error: "invalid_credentials",
+              code: 401,
+              remaining_attempts: failStatus.remainingAttempts,
+            },
+        {
+          authMethod: "admin",
+          extraHeaders:
+            failStatus.remainingAttempts <= 0
+              ? { "retry-after": String(failStatus.retryAfterSeconds) }
+              : undefined,
+        },
+      );
+    }
+
+    const userRes = await getAdminUser(env.DB);
+    if (!userRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        userRes.code,
+        startedAt,
+        errorBody(userRes.error, userRes.code),
+        { authMethod: "admin" },
+      );
+    }
+    const user = userRes.value;
+    if (user === null) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        403,
+        startedAt,
+        errorBody("admin_not_initialized", 403),
+        { authMethod: "admin" },
+      );
+    }
+
+    const usernameMatch = timingSafeEqual(valid.value.username, user.username);
+    let passwordMatch = false;
+    if (usernameMatch) {
+      passwordMatch = await verifyPassword(valid.value.password, user.password_hash);
+    } else {
+      await runDummyPasswordCheck(valid.value.password);
+    }
+
+    if (!usernameMatch || !passwordMatch) {
+      const failStatus = await recordLoginFailure(env, ip);
+      if (failStatus.remainingAttempts <= 0) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          429,
+          startedAt,
+          {
+            ok: false,
+            error: "too_many_login_attempts",
+            code: 429,
+            retry_after_seconds: failStatus.retryAfterSeconds,
+          },
+          {
+            authMethod: "admin",
+            extraHeaders: { "retry-after": String(failStatus.retryAfterSeconds) },
+          },
+        );
+      }
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        401,
+        startedAt,
+        {
+          ok: false,
+          error: "invalid_credentials",
+          code: 401,
+          remaining_attempts: failStatus.remainingAttempts,
+        },
+        { authMethod: "admin" },
+      );
+    }
+
+    await clearLoginFailures(env, ip);
+    const ttlSeconds = valid.value.remember
+      ? SESSION_TTL_REMEMBER_SECONDS
+      : SESSION_TTL_SHORT_SECONDS;
+    const sessionMat = await generateSessionMaterial();
+    const sessionRes = await createAdminSession(env.DB, {
+      tokenHash: sessionMat.hash,
+      username: user.username,
+      ipAddress: ip,
+      userAgent: request.headers.get("User-Agent") ?? undefined,
+      ttlSeconds,
+    });
+    if (!sessionRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        sessionRes.code,
+        startedAt,
+        errorBody(sessionRes.error, sessionRes.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, username: user.username },
+      {
+        authMethod: "admin",
+        extraHeaders: {
+          "set-cookie": buildSessionCookie(sessionMat.token, ttlSeconds, isHttps),
+        },
+      },
+    );
+  }
+
+  // POST /v1/admin/auth/logout
+  if (subPath === "/auth/logout" && method === "POST") {
+    const token = parseCookieValue(request.headers.get("Cookie"), ADMIN_SESSION_COOKIE);
+    if (token !== null) {
+      if (request.headers.get(ADMIN_CSRF_HEADER) !== "1") {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          403,
+          startedAt,
+          errorBody("csrf_header_required", 403),
+          { authMethod: "admin" },
+        );
+      }
+      await deleteAdminSessionByHash(env.DB, await hashSha256Hex(token));
+    }
+
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true },
+      {
+        authMethod: "admin",
+        extraHeaders: { "set-cookie": buildClearSessionCookie(isHttps) },
+      },
+    );
+  }
+
+  // POST /v1/admin/auth/reset-password (recovery using MASTER_TOKEN)
+  if (subPath === "/auth/reset-password" && method === "POST") {
+    if (!env.MASTER_TOKEN || env.MASTER_TOKEN.length === 0) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        500,
+        startedAt,
+        errorBody("admin_not_configured", 500),
+        { authMethod: "admin" },
+      );
+    }
+
+    const bf = await checkLoginBruteForce(env, ip);
+    if (!bf.allowed) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        429,
+        startedAt,
+        {
+          ok: false,
+          error: "too_many_login_attempts",
+          code: 429,
+          retry_after_seconds: bf.retryAfterSeconds,
+        },
+        {
+          authMethod: "admin",
+          extraHeaders: { "retry-after": String(bf.retryAfterSeconds) },
+        },
+      );
+    }
+
+    const parsed = await readAndParseAdminJson(request);
+    if (!parsed.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        parsed.code,
+        startedAt,
+        errorBody(parsed.error, parsed.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    const valid = validateAdminResetPasswordInput(parsed.value);
+    if (!valid.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        valid.code,
+        startedAt,
+        errorBody(valid.error, valid.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    if (!timingSafeEqual(valid.value.masterToken, env.MASTER_TOKEN)) {
+      const failStatus = await recordLoginFailure(env, ip);
+      if (failStatus.remainingAttempts <= 0) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          429,
+          startedAt,
+          {
+            ok: false,
+            error: "too_many_login_attempts",
+            code: 429,
+            retry_after_seconds: failStatus.retryAfterSeconds,
+          },
+          {
+            authMethod: "admin",
+            extraHeaders: { "retry-after": String(failStatus.retryAfterSeconds) },
+          },
+        );
+      }
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        401,
+        startedAt,
+        {
+          ok: false,
+          error: "invalid_master_token",
+          code: 401,
+          remaining_attempts: failStatus.remainingAttempts,
+        },
+        { authMethod: "admin" },
+      );
+    }
+
+    const userRes = await getAdminUser(env.DB);
+    if (!userRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        userRes.code,
+        startedAt,
+        errorBody(userRes.error, userRes.code),
+        { authMethod: "admin" },
+      );
+    }
+    if (userRes.value === null) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        404,
+        startedAt,
+        errorBody("admin_not_initialized", 404),
+        { authMethod: "admin" },
+      );
+    }
+
+    const nextUsername = valid.value.newUsername ?? userRes.value.username;
+    const nextHash = await hashPassword(valid.value.newPassword);
+    const updated = await updateSingleAdminCredentials(env.DB, nextUsername, nextHash);
+    if (!updated.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        updated.code,
+        startedAt,
+        errorBody(updated.error, updated.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    await deleteAllAdminSessions(env.DB);
+    await clearLoginFailures(env, ip);
+
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, username: nextUsername },
+      {
+        authMethod: "admin",
+        extraHeaders: { "set-cookie": buildClearSessionCookie(isHttps) },
+      },
+    );
+  }
+
+  return null;
+}
+
 async function handleAdminApi(
   request: Request,
   env: AppEnv,
@@ -855,6 +1471,21 @@ async function handleAdminApi(
   startedAt: number,
 ): Promise<Response> {
   const path = url.pathname;
+  const subPath = path.slice("/v1/admin".length);
+
+  // Public auth endpoints (status / setup / login / logout / reset-password)
+  const publicAuthResponse = await handlePublicAdminAuth(
+    request,
+    env,
+    requestId,
+    url,
+    subPath,
+    startedAt,
+  );
+  if (publicAuthResponse !== null) {
+    return publicAuthResponse;
+  }
+
   const adminRes = await verifyAdminRequest(request, env);
   if (!adminRes.ok) {
     return responseWithLog(
@@ -869,7 +1500,7 @@ async function handleAdminApi(
   }
 
   const method = request.method;
-  const subPath = path.slice("/v1/admin".length);
+  const adminAuth = adminRes.value;
 
   // 1. Overview
   if (method === "GET" && subPath === "/overview") {
@@ -1826,6 +2457,228 @@ async function handleAdminApi(
       200,
       startedAt,
       { ok: true, settings: saved.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  // 9. Admin Account Security & Active Sessions
+  if (subPath === "/auth/password" && method === "POST") {
+    const parsed = await readAndParseAdminJson(request);
+    if (!parsed.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        parsed.code,
+        startedAt,
+        errorBody(parsed.error, parsed.code),
+        { authMethod: "admin" },
+      );
+    }
+    const valid = validateAdminPasswordChangeInput(parsed.value);
+    if (!valid.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        valid.code,
+        startedAt,
+        errorBody(valid.error, valid.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    const userRes = await getAdminUser(env.DB);
+    if (!userRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        userRes.code,
+        startedAt,
+        errorBody(userRes.error, userRes.code),
+        { authMethod: "admin" },
+      );
+    }
+    if (userRes.value === null) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        404,
+        startedAt,
+        errorBody("admin_not_initialized", 404),
+        { authMethod: "admin" },
+      );
+    }
+
+    if (adminAuth.authType === "session") {
+      if (!valid.value.currentPassword) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          400,
+          startedAt,
+          errorBody("current_password_required", 400),
+          { authMethod: "admin" },
+        );
+      }
+      const okPwd = await verifyPassword(valid.value.currentPassword, userRes.value.password_hash);
+      if (!okPwd) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          401,
+          startedAt,
+          errorBody("invalid_current_password", 401),
+          { authMethod: "admin" },
+        );
+      }
+    }
+
+    const nextUsername = valid.value.newUsername ?? userRes.value.username;
+    const nextHash = await hashPassword(valid.value.newPassword);
+    const updated = await updateSingleAdminCredentials(env.DB, nextUsername, nextHash);
+    if (!updated.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        updated.code,
+        startedAt,
+        errorBody(updated.error, updated.code),
+        { authMethod: "admin" },
+      );
+    }
+
+    // Revoke all old sessions and issue a fresh session cookie if currently on session auth
+    await deleteAllAdminSessions(env.DB);
+    let extraHeaders: Record<string, string> | undefined;
+    if (adminAuth.authType === "session") {
+      const mat = await generateSessionMaterial();
+      const sesRes = await createAdminSession(env.DB, {
+        tokenHash: mat.hash,
+        username: nextUsername,
+        ipAddress: adminAuth.ipAddress,
+        userAgent: request.headers.get("User-Agent") ?? undefined,
+        ttlSeconds: SESSION_TTL_REMEMBER_SECONDS,
+      });
+      if (sesRes.ok) {
+        extraHeaders = {
+          "set-cookie": buildSessionCookie(
+            mat.token,
+            SESSION_TTL_REMEMBER_SECONDS,
+            url.protocol === "https:",
+          ),
+        };
+      }
+    }
+
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, username: nextUsername },
+      { authMethod: "admin", extraHeaders },
+    );
+  }
+
+  if (subPath === "/sessions" && method === "GET") {
+    const res = await listAdminSessions(env.DB, adminAuth.sessionId);
+    if (!res.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        res.code,
+        startedAt,
+        errorBody(res.error, res.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, items: res.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  if (subPath === "/sessions" && method === "DELETE") {
+    const res = await deleteAllAdminSessions(env.DB, adminAuth.sessionId);
+    if (!res.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        res.code,
+        startedAt,
+        errorBody(res.error, res.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, revoked: res.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  const sessionItemMatch = /^\/sessions\/([^/]+)$/.exec(subPath);
+  if (sessionItemMatch && method === "DELETE") {
+    const id = safeDecodeURIComponent(sessionItemMatch[1]);
+    if (id === null) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        400,
+        startedAt,
+        errorBody("invalid_path_param", 400),
+        { authMethod: "admin" },
+      );
+    }
+    const res = await deleteAdminSessionById(env.DB, id);
+    if (!res.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        res.code,
+        startedAt,
+        errorBody(res.error, res.code),
+        { authMethod: "admin" },
+      );
+    }
+    if (!res.value) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        404,
+        startedAt,
+        errorBody("session_not_found", 404),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, deleted: id },
       { authMethod: "admin" },
     );
   }

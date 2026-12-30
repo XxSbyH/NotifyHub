@@ -1,5 +1,5 @@
-import { checkRateLimit } from "./state-do";
-import { getApiKeyByHash, getSystemSettings } from "./store";
+import { checkRateLimit, resetRateLimit } from "./state-do";
+import { getAdminSessionByHash, getApiKeyByHash, getSystemSettings } from "./store";
 import type { ApiKeyRecord, AppEnv, AuthContext, Result } from "./types";
 
 const encoder = new TextEncoder();
@@ -7,8 +7,23 @@ const decoder = new TextDecoder();
 
 export const REQUEST_BODY_LIMIT_BYTES = 10 * 1024;
 export const HMAC_WINDOW_SECONDS = 5 * 60;
+export const ADMIN_SESSION_COOKIE = "nh_session";
+export const ADMIN_CSRF_HEADER = "x-notifyhub-csrf";
+export const SESSION_TTL_REMEMBER_SECONDS = 7 * 24 * 3600;
+export const SESSION_TTL_SHORT_SECONDS = 12 * 3600;
+
 const ADMIN_FAIL_LIMIT = 20;
 const ADMIN_FAIL_WINDOW_SECONDS = 5 * 60;
+export const LOGIN_IP_FAIL_LIMIT = 5;
+export const LOGIN_GLOBAL_FAIL_LIMIT = 15;
+export const LOGIN_FAIL_WINDOW_SECONDS = 15 * 60;
+
+const PBKDF2_ITERATIONS = 100_000;
+const PBKDF2_HASH_BYTES = 32;
+// Fixed valid dummy hash for constant-time rejection when username doesn't exist
+const DUMMY_PASSWORD_HASH =
+  "pbkdf2_sha256$100000$00112233445566778899aabbccddeeff$0000000000000000000000000000000000000000000000000000000000000000";
+
 const TIMESTAMP_PATTERN = /^\d{9,12}$/;
 
 function fail<T>(error: string, code = 401): Result<T> {
@@ -18,6 +33,17 @@ function fail<T>(error: string, code = 401): Result<T> {
 function toHex(buffer: ArrayBuffer | Uint8Array): string {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function fromHex(hex: string): Uint8Array | null {
+  if (hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) {
+    return null;
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
 }
 
 export function bodySizeBytes(rawBody: string): number {
@@ -114,6 +140,119 @@ export async function generateApiKeyMaterial(): Promise<{
   return { plaintext, prefix, hash };
 }
 
+export async function generateSessionMaterial(): Promise<{
+  token: string;
+  hash: string;
+}> {
+  const randomBytes = new Uint8Array(32);
+  crypto.getRandomValues(randomBytes);
+  const token = `nhs_${toHex(randomBytes)}`;
+  const hash = await hashSha256Hex(token);
+  return { token, hash };
+}
+
+async function derivePbkdf2Hex(
+  password: string,
+  salt: Uint8Array,
+  iterations: number,
+): Promise<string> {
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const derived = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt: salt as unknown as BufferSource,
+      iterations,
+      hash: "SHA-256",
+    },
+    keyMaterial,
+    PBKDF2_HASH_BYTES * 8,
+  );
+  return toHex(derived);
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const derivedHex = await derivePbkdf2Hex(password, salt, PBKDF2_ITERATIONS);
+  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${toHex(salt)}$${derivedHex}`;
+}
+
+export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  const parts = storedHash.split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") {
+    return false;
+  }
+  const iterations = Number.parseInt(parts[1], 10);
+  const salt = fromHex(parts[2]);
+  const expectedHex = parts[3];
+  if (!Number.isFinite(iterations) || iterations < 10_000 || iterations > 100_000 || salt === null) {
+    return false;
+  }
+  const actualHex = await derivePbkdf2Hex(password, salt, iterations);
+  return timingSafeEqual(actualHex, expectedHex);
+}
+
+export async function runDummyPasswordCheck(password: string): Promise<void> {
+  await verifyPassword(password, DUMMY_PASSWORD_HASH);
+}
+
+export function parseCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (!cookieHeader) {
+    return null;
+  }
+  const pairs = cookieHeader.split(";");
+  for (const pair of pairs) {
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx === -1) {
+      continue;
+    }
+    const key = pair.slice(0, eqIdx).trim();
+    if (key === name) {
+      const value = pair.slice(eqIdx + 1).trim();
+      return value.length > 0 ? value : null;
+    }
+  }
+  return null;
+}
+
+export function buildSessionCookie(
+  token: string,
+  maxAgeSeconds: number,
+  isHttps: boolean,
+): string {
+  const parts = [
+    `${ADMIN_SESSION_COOKIE}=${token}`,
+    "HttpOnly",
+    "SameSite=Strict",
+    "Path=/",
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (isHttps) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+export function buildClearSessionCookie(isHttps: boolean): string {
+  const parts = [
+    `${ADMIN_SESSION_COOKIE}=`,
+    "HttpOnly",
+    "SameSite=Strict",
+    "Path=/",
+    "Max-Age=0",
+  ];
+  if (isHttps) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
 function parseBearerToken(header: string | null): string | null {
   if (header === null) {
     return null;
@@ -125,8 +264,79 @@ function parseBearerToken(header: string | null): string | null {
   return parts[1];
 }
 
-function requestIp(request: Request): string | undefined {
+export function requestIp(request: Request): string | undefined {
   return request.headers.get("CF-Connecting-IP") ?? undefined;
+}
+
+export interface LoginBruteForceStatus {
+  allowed: boolean;
+  remainingAttempts: number;
+  retryAfterSeconds: number;
+}
+
+export async function checkLoginBruteForce(
+  env: AppEnv,
+  ipAddress?: string,
+): Promise<LoginBruteForceStatus> {
+  const ipKey = `login_fail_ip:${ipAddress ?? "anonymous"}`;
+  const [ipPeek, globalPeek] = await Promise.all([
+    checkRateLimit(env, ipKey, LOGIN_IP_FAIL_LIMIT, LOGIN_FAIL_WINDOW_SECONDS, false),
+    checkRateLimit(
+      env,
+      "login_fail_global",
+      LOGIN_GLOBAL_FAIL_LIMIT,
+      LOGIN_FAIL_WINDOW_SECONDS,
+      false,
+    ),
+  ]);
+
+  const now = Date.now();
+  if (!ipPeek.allowed || !globalPeek.allowed) {
+    const blockedReset = !ipPeek.allowed ? ipPeek.resetAt : globalPeek.resetAt;
+    const retryAfterSeconds = Math.max(1, Math.ceil((blockedReset - now) / 1000));
+    return {
+      allowed: false,
+      remainingAttempts: 0,
+      retryAfterSeconds,
+    };
+  }
+
+  return {
+    allowed: true,
+    remainingAttempts: Math.min(ipPeek.remaining, globalPeek.remaining),
+    retryAfterSeconds: 0,
+  };
+}
+
+export async function recordLoginFailure(
+  env: AppEnv,
+  ipAddress?: string,
+): Promise<LoginBruteForceStatus> {
+  const ipKey = `login_fail_ip:${ipAddress ?? "anonymous"}`;
+  const [ipRes, globalRes] = await Promise.all([
+    checkRateLimit(env, ipKey, LOGIN_IP_FAIL_LIMIT, LOGIN_FAIL_WINDOW_SECONDS, true),
+    checkRateLimit(
+      env,
+      "login_fail_global",
+      LOGIN_GLOBAL_FAIL_LIMIT,
+      LOGIN_FAIL_WINDOW_SECONDS,
+      true,
+    ),
+  ]);
+
+  const remaining = Math.min(ipRes.remaining, globalRes.remaining);
+  const now = Date.now();
+  const resetAt = ipRes.remaining <= globalRes.remaining ? ipRes.resetAt : globalRes.resetAt;
+  return {
+    allowed: remaining > 0,
+    remainingAttempts: remaining,
+    retryAfterSeconds: remaining <= 0 ? Math.max(1, Math.ceil((resetAt - now) / 1000)) : 0,
+  };
+}
+
+export async function clearLoginFailures(env: AppEnv, ipAddress?: string): Promise<void> {
+  const ipKey = `login_fail_ip:${ipAddress ?? "anonymous"}`;
+  await resetRateLimit(env, ipKey);
 }
 
 async function validateApiKeyRecord(
@@ -288,45 +498,110 @@ export async function authenticateNotifyRequest(
   return authResult;
 }
 
-export async function verifyAdminRequest(
+export interface AdminAuthResult {
+  principal: "admin";
+  authType: "master_token" | "session";
+  username?: string;
+  sessionId?: string;
+  ipAddress?: string;
+}
+
+export async function verifyAdminSessionCookie(
   request: Request,
   env: AppEnv,
-): Promise<Result<{ principal: "admin"; ipAddress?: string }>> {
-  if (!env.MASTER_TOKEN || env.MASTER_TOKEN.length === 0) {
-    return fail("admin_not_configured", 500);
-  }
-
-  const ipAddress = requestIp(request);
-  const failBucket = `admin_fail:${ipAddress ?? "anonymous"}`;
-
-  // Peek brute-force bucket first
-  const peek = await checkRateLimit(
-    env,
-    failBucket,
-    ADMIN_FAIL_LIMIT,
-    ADMIN_FAIL_WINDOW_SECONDS,
-    false,
-  );
-  if (!peek.allowed) {
-    return fail("rate_limit_exceeded", 429);
-  }
-
-  const token = parseBearerToken(request.headers.get("Authorization"));
-  if (token === null) {
-    await checkRateLimit(env, failBucket, ADMIN_FAIL_LIMIT, ADMIN_FAIL_WINDOW_SECONDS, true);
+  requireCsrf: boolean,
+): Promise<Result<AdminAuthResult>> {
+  const sessionToken = parseCookieValue(request.headers.get("Cookie"), ADMIN_SESSION_COOKIE);
+  if (sessionToken === null) {
     return fail("invalid_authorization", 401);
   }
 
-  if (!timingSafeEqual(token, env.MASTER_TOKEN)) {
-    await checkRateLimit(env, failBucket, ADMIN_FAIL_LIMIT, ADMIN_FAIL_WINDOW_SECONDS, true);
-    return fail("invalid_master_token", 401);
+  if (requireCsrf && request.headers.get(ADMIN_CSRF_HEADER) !== "1") {
+    return fail("csrf_header_required", 403);
+  }
+
+  const tokenHash = await hashSha256Hex(sessionToken);
+  const sessionRes = await getAdminSessionByHash(env.DB, tokenHash);
+  if (!sessionRes.ok) {
+    return sessionRes;
+  }
+  const session = sessionRes.value;
+  if (session === null || !timingSafeEqual(tokenHash, session.token_hash)) {
+    return fail("session_expired", 401);
   }
 
   return {
     ok: true,
     value: {
       principal: "admin",
-      ipAddress,
+      authType: "session",
+      username: session.username,
+      sessionId: session.id,
+      ipAddress: requestIp(request),
     },
   };
+}
+
+export async function verifyAdminRequest(
+  request: Request,
+  env: AppEnv,
+): Promise<Result<AdminAuthResult>> {
+  const ipAddress = requestIp(request);
+  const authHeader = request.headers.get("Authorization");
+
+  // 1. Programmatic Bearer MASTER_TOKEN mode (for CI/scripts & legacy compatibility)
+  if (authHeader !== null) {
+    if (!env.MASTER_TOKEN || env.MASTER_TOKEN.length === 0) {
+      return fail("admin_not_configured", 500);
+    }
+
+    const failBucket = `admin_fail:${ipAddress ?? "anonymous"}`;
+    const peek = await checkRateLimit(
+      env,
+      failBucket,
+      ADMIN_FAIL_LIMIT,
+      ADMIN_FAIL_WINDOW_SECONDS,
+      false,
+    );
+    if (!peek.allowed) {
+      return fail("rate_limit_exceeded", 429);
+    }
+
+    const token = parseBearerToken(authHeader);
+    if (token === null) {
+      await checkRateLimit(env, failBucket, ADMIN_FAIL_LIMIT, ADMIN_FAIL_WINDOW_SECONDS, true);
+      return fail("invalid_authorization", 401);
+    }
+
+    if (!timingSafeEqual(token, env.MASTER_TOKEN)) {
+      await checkRateLimit(env, failBucket, ADMIN_FAIL_LIMIT, ADMIN_FAIL_WINDOW_SECONDS, true);
+      return fail("invalid_master_token", 401);
+    }
+
+    return {
+      ok: true,
+      value: {
+        principal: "admin",
+        authType: "master_token",
+        ipAddress,
+      },
+    };
+  }
+
+  // 2. Browser HttpOnly Session Cookie mode (with CSRF protection on mutating methods)
+  const isMutating = request.method !== "GET" && request.method !== "HEAD";
+  const cookieRes = await verifyAdminSessionCookie(request, env, isMutating);
+  if (cookieRes.ok) {
+    return cookieRes;
+  }
+
+  if (cookieRes.code === 403) {
+    return cookieRes;
+  }
+
+  if (!env.MASTER_TOKEN || env.MASTER_TOKEN.length === 0) {
+    return fail("admin_not_configured", 500);
+  }
+
+  return fail("invalid_authorization", 401);
 }

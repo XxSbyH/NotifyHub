@@ -1,49 +1,131 @@
+import { renderAdminUiHtml } from "./admin-ui";
 import {
-  REQUEST_BODY_LIMIT_BYTES,
-  authenticateRequest,
-  bodySizeBytes,
+  authenticateNotifyRequest,
+  generateApiKeyMaterial,
+  readBoundedBody,
   verifyAdminRequest,
 } from "./auth";
-import { formatTelegramMessage } from "./formatter";
-import { applyChannelCommand, resolveChannel } from "./router";
-import { sendTelegramMessage } from "./telegram";
+import { safeSliceCodeUnits } from "./formatter";
+import { sendViaProvider } from "./providers/registry";
+import { resolveDeliveryRoutes } from "./routing";
+import { checkDedupWindow, enqueueRetryJob } from "./state-do";
+import {
+  createApiKey,
+  createRoutingRule,
+  deleteApiKey,
+  deleteRoutingRule,
+  deleteTarget,
+  deleteTemplate,
+  getOverviewStats,
+  getSystemSettings,
+  getTargetBySlug,
+  getTemplateBySlug,
+  insertDelivery,
+  listApiKeys,
+  listDiscoveredProjects,
+  listRoutingRules,
+  listTargets,
+  listTemplates,
+  queryDeliveries,
+  recordDiscoveredProject,
+  sanitizeTargetForAdmin,
+  updateApiKey,
+  updateRoutingRule,
+  updateSystemSettings,
+  upsertTarget,
+  upsertTemplate,
+} from "./store";
+import { renderTemplateString } from "./templates";
 import type {
   AppEnv,
+  AuthMethod,
+  DeliveryTargetOutcome,
   ErrorResponse,
   HealthResponse,
+  NormalizedNotifyPayload,
+  NotifyInput,
   NotifyLevel,
-  NotifyPayload,
   RequestLogContext,
+  Result,
 } from "./types";
-import { validateChannelCommand, validateNotifyPayload } from "./validator";
+import {
+  isValidProject,
+  parseDeliveryQuery,
+  validateApiKeyCreateInput,
+  validateApiKeyUpdateInput,
+  validateLegacyChannelCommand,
+  validateNotifyInput,
+  validatePlainTextNotifyInput,
+  validateRoutingRuleInput,
+  validateSettingsPatch,
+  validateTargetInput,
+  validateTemplateInput,
+} from "./validator";
+import { API_VERSION, APP_VERSION, SCHEMA_VERSION } from "./version";
 
-interface ParseResult {
-  ok: true;
-  value: unknown;
+export { NotifyStateDO } from "./state-do";
+
+function currentVersion(env: AppEnv): string {
+  return env.VERSION ?? APP_VERSION;
 }
 
-interface ParseFailure {
-  ok: false;
+function commonHeaders(requestId: string, env: AppEnv): Record<string, string> {
+  return {
+    "x-request-id": requestId,
+    "x-notifyhub-version": currentVersion(env),
+    "x-api-version": API_VERSION,
+  };
 }
 
-type JsonParseResult = ParseResult | ParseFailure;
-
-function jsonResponse(body: unknown, status: number, requestId: string): Response {
+function jsonResponse(
+  body: unknown,
+  status: number,
+  requestId: string,
+  env: AppEnv,
+): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
+      ...commonHeaders(requestId, env),
       "content-type": "application/json; charset=UTF-8",
-      "x-request-id": requestId,
+      "cache-control": "no-store",
+    },
+  });
+}
+
+function htmlResponse(html: string, requestId: string, env: AppEnv): Response {
+  return new Response(html, {
+    status: 200,
+    headers: {
+      ...commonHeaders(requestId, env),
+      "content-type": "text/html; charset=UTF-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "referrer-policy": "no-referrer",
+      "content-security-policy":
+        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     },
   });
 }
 
 function errorBody(error: string, code: number): ErrorResponse {
-  return {
-    ok: false,
-    error,
-    code,
-  };
+  return { ok: false, error, code };
+}
+
+function sanitizePathForLog(pathname: string): string {
+  if (pathname === "/v1/send" || pathname.startsWith("/v1/send/")) {
+    return "/v1/send/:key";
+  }
+  return pathname;
+}
+
+function safeDecodeURIComponent(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
 }
 
 function logRequest(context: RequestLogContext): void {
@@ -51,8 +133,9 @@ function logRequest(context: RequestLogContext): void {
     JSON.stringify({
       event: "request_complete",
       request_id: context.requestId,
-      path: context.path,
-      channel: context.channel ?? null,
+      path: sanitizePathForLog(context.path),
+      project: context.project ?? null,
+      target: context.target ?? null,
       level: context.level ?? null,
       auth_method: context.authMethod ?? null,
       status: context.status,
@@ -71,7 +154,7 @@ function logUnhandledError(
     JSON.stringify({
       event: "request_failed",
       request_id: requestId,
-      path,
+      path: sanitizePathForLog(path),
       status: 500,
       duration_ms: durationMs,
       error: "internal_error",
@@ -80,32 +163,18 @@ function logUnhandledError(
   );
 }
 
-function isJsonRequest(request: Request): boolean {
-  const contentType = request.headers.get("content-type");
-  return contentType !== null && contentType.toLowerCase().startsWith("application/json");
-}
-
-function parseJson(rawBody: string): JsonParseResult {
-  try {
-    return {
-      ok: true,
-      value: JSON.parse(rawBody),
-    };
-  } catch {
-    return { ok: false };
-  }
-}
-
 function responseWithLog(
   requestId: string,
+  env: AppEnv,
   path: string,
   status: number,
   startedAt: number,
   body: unknown,
   details: {
-    channel?: string;
+    target?: string;
+    project?: string;
     level?: NotifyLevel;
-    authMethod?: "bearer" | "hmac" | "admin";
+    authMethod?: AuthMethod | "admin";
   } = {},
 ): Response {
   logRequest({
@@ -113,30 +182,132 @@ function responseWithLog(
     path,
     status,
     durationMs: Date.now() - startedAt,
-    channel: details.channel,
+    target: details.target,
+    project: details.project,
     level: details.level,
     authMethod: details.authMethod,
   });
 
-  return jsonResponse(body, status, requestId);
+  return jsonResponse(body, status, requestId, env);
 }
 
-async function readRequestBody(
-  request: Request,
-): Promise<string> {
-  return request.text();
+function isJsonContentType(request: Request): boolean {
+  const ct = request.headers.get("content-type");
+  return ct !== null && ct.toLowerCase().startsWith("application/json");
+}
+
+function isPlainTextContentType(request: Request): boolean {
+  const ct = request.headers.get("content-type");
+  return ct !== null && ct.toLowerCase().startsWith("text/plain");
+}
+
+function parseJsonSafe(rawBody: string): Result<unknown> {
+  try {
+    return { ok: true, value: JSON.parse(rawBody) };
+  } catch {
+    return { ok: false, error: "invalid_json", code: 400 };
+  }
+}
+
+async function readAndParseAdminJson(request: Request): Promise<Result<unknown>> {
+  if (!isJsonContentType(request)) {
+    return { ok: false, error: "invalid_content_type", code: 400 };
+  }
+  const bodyRes = await readBoundedBody(request);
+  if (!bodyRes.ok) {
+    return bodyRes;
+  }
+  return parseJsonSafe(bodyRes.value);
+}
+
+function parseMessageIdForResponse(externalId: string | undefined): string | number | undefined {
+  if (externalId === undefined) {
+    return undefined;
+  }
+  if (/^\d+$/.test(externalId)) {
+    return Number(externalId);
+  }
+  return externalId;
+}
+
+async function resolveNormalizedPayload(
+  env: AppEnv,
+  input: NotifyInput,
+  defaultProject?: string,
+): Promise<Result<NormalizedNotifyPayload>> {
+  const metaProject =
+    typeof input.metadata.project === "string" && isValidProject(input.metadata.project)
+      ? input.metadata.project
+      : undefined;
+  const project = input.project ?? defaultProject ?? metaProject;
+
+  let level: NotifyLevel = input.level ?? "info";
+  let title = input.title;
+  let message = input.message;
+
+  if (input.template !== undefined) {
+    const tplRes = await getTemplateBySlug(env.DB, input.template);
+    if (!tplRes.ok) {
+      return tplRes;
+    }
+    const tpl = tplRes.value;
+    if (tpl === null) {
+      return { ok: false, error: "template_not_found", code: 404 };
+    }
+
+    const vars: Record<string, string | number | boolean> = {
+      ...input.metadata,
+      ...(input.vars ?? {}),
+    };
+    if (project && vars.project === undefined) {
+      vars.project = project;
+    }
+
+    level = input.level ?? tpl.default_level;
+    title = safeSliceCodeUnits(
+      (input.title ?? renderTemplateString(tpl.title_template, vars)).trim(),
+      100,
+    );
+    message = (input.message ?? renderTemplateString(tpl.message_template, vars)).trim();
+  }
+
+  if (!message || message.trim().length === 0) {
+    return { ok: false, error: "invalid_message", code: 400 };
+  }
+
+  const finalTitle =
+    title && title.length > 0 ? title : project ? `${project} 通知` : "NotifyHub 通知";
+
+  return {
+    ok: true,
+    value: {
+      project,
+      level,
+      title: finalTitle,
+      message,
+      tags: input.tags,
+      metadata: input.metadata,
+      link: input.link,
+    },
+  };
 }
 
 async function handleNotify(
   request: Request,
   env: AppEnv,
+  ctx: ExecutionContext,
   requestId: string,
-  path: string,
+  url: URL,
   startedAt: number,
+  urlKey?: string,
 ): Promise<Response> {
-  if (!isJsonRequest(request)) {
+  const path = urlKey !== undefined ? "/v1/send/:key" : url.pathname;
+  const isUrlPush = urlKey !== undefined;
+
+  if (!isUrlPush && !isJsonContentType(request) && !isPlainTextContentType(request)) {
     return responseWithLog(
       requestId,
+      env,
       path,
       400,
       startedAt,
@@ -144,290 +315,1637 @@ async function handleNotify(
     );
   }
 
-  const rawBody = await readRequestBody(request);
-
-  if (bodySizeBytes(rawBody) > REQUEST_BODY_LIMIT_BYTES) {
+  const bodyRes = await readBoundedBody(request);
+  if (!bodyRes.ok) {
     return responseWithLog(
       requestId,
+      env,
       path,
-      413,
+      bodyRes.code,
       startedAt,
-      errorBody("payload_too_large", 413),
+      errorBody(bodyRes.error, bodyRes.code),
     );
   }
+  const rawBody = bodyRes.value;
 
-  const authResult = await authenticateRequest(request, env, rawBody);
-
-  if (!authResult.ok) {
+  const authRes = await authenticateNotifyRequest(request, env, rawBody, urlKey);
+  if (!authRes.ok) {
     return responseWithLog(
       requestId,
+      env,
       path,
-      authResult.code,
+      authRes.code,
       startedAt,
-      errorBody(authResult.error, authResult.code),
+      errorBody(authRes.error, authRes.code),
       {
-        authMethod: request.headers.has("Authorization") ? "bearer" : request.headers.has("X-Signature-256") ? "hmac" : undefined,
+        authMethod: isUrlPush
+          ? "url_key"
+          : request.headers.has("Authorization")
+            ? "bearer"
+            : request.headers.has("X-Signature-256")
+              ? "hmac"
+              : undefined,
       },
     );
   }
+  const auth = authRes.value;
 
-  const parsed = parseJson(rawBody);
-
-  if (!parsed.ok) {
+  let inputRes: Result<NotifyInput>;
+  if (isJsonContentType(request) && rawBody.trim().length > 0) {
+    const parsed = parseJsonSafe(rawBody);
+    if (!parsed.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        400,
+        startedAt,
+        errorBody("invalid_json", 400),
+        { authMethod: auth.method },
+      );
+    }
+    inputRes = validateNotifyInput(parsed.value);
+  } else if (isPlainTextContentType(request) || isUrlPush) {
+    inputRes = validatePlainTextNotifyInput(rawBody, url);
+  } else {
     return responseWithLog(
       requestId,
+      env,
       path,
       400,
       startedAt,
       errorBody("invalid_json", 400),
-      {
-        authMethod: authResult.value.method,
-      },
+      { authMethod: auth.method },
     );
   }
 
-  const payloadResult = validateNotifyPayload(parsed.value);
-
-  if (!payloadResult.ok) {
+  if (!inputRes.ok) {
     return responseWithLog(
       requestId,
+      env,
       path,
-      payloadResult.code,
+      inputRes.code,
       startedAt,
-      errorBody(payloadResult.error, payloadResult.code),
-      {
-        authMethod: authResult.value.method,
-      },
+      errorBody(inputRes.error, inputRes.code),
+      { authMethod: auth.method },
     );
   }
+  const input = inputRes.value;
 
-  const payload = payloadResult.value;
-  const channelResult = await resolveChannel(env, payload, authResult.value);
-
-  if (!channelResult.ok) {
+  const payloadRes = await resolveNormalizedPayload(env, input, auth.defaultProject);
+  if (!payloadRes.ok) {
     return responseWithLog(
       requestId,
+      env,
       path,
-      channelResult.code,
+      payloadRes.code,
       startedAt,
-      errorBody(channelResult.error, channelResult.code),
+      errorBody(payloadRes.error, payloadRes.code),
+      { authMethod: auth.method },
+    );
+  }
+  const payload = payloadRes.value;
+
+  const settings = await getSystemSettings(env.DB);
+  const routesRes = await resolveDeliveryRoutes(env.DB, payload, auth, {
+    explicitTarget: input.target,
+    explicitSilent: input.silent,
+    quietHours: settings.quiet_hours,
+  });
+
+  if (!routesRes.ok) {
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      routesRes.code,
+      startedAt,
+      errorBody(routesRes.error, routesRes.code),
       {
-        channel: payload.channel,
+        target: input.target,
+        project: payload.project,
         level: payload.level,
-        authMethod: authResult.value.method,
+        authMethod: auth.method,
       },
     );
   }
+  const routes = routesRes.value;
 
-  if (channelResult.value.filtered) {
+  if (payload.project) {
+    ctx.waitUntil(
+      recordDiscoveredProject(env.DB, payload.project, payload.level, routes[0]?.target.slug),
+    );
+  }
+
+  const deliveries: DeliveryTargetOutcome[] = [];
+
+  for (const route of routes) {
+    const targetStarted = Date.now();
+    const { target, filtered, silent } = route;
+
+    if (filtered) {
+      deliveries.push({
+        target: target.slug,
+        provider: target.provider,
+        outcome: "filtered",
+      });
+      ctx.waitUntil(
+        insertDelivery(env.DB, {
+          request_id: requestId,
+          project: payload.project,
+          target_slug: target.slug,
+          provider: target.provider,
+          level: payload.level,
+          auth_method: auth.method,
+          key_id: auth.keyId,
+          outcome: "filtered",
+          status_code: 200,
+          duration_ms: Date.now() - targetStarted,
+        }),
+      );
+      continue;
+    }
+
+    const effectiveDedupTtl =
+      input.dedupKey !== undefined
+        ? (input.dedupTtl ?? (target.default_dedup_ttl > 0 ? target.default_dedup_ttl : 60))
+        : 0;
+
+    if (input.dedupKey !== undefined && effectiveDedupTtl > 0) {
+      const dedupRes = await checkDedupWindow(env, {
+        dedupId: `${target.slug}:${input.dedupKey}`,
+        dedupKey: input.dedupKey,
+        targetSlug: target.slug,
+        provider: target.provider,
+        targetConfig: target.config,
+        project: payload.project,
+        level: payload.level,
+        windowSeconds: effectiveDedupTtl,
+        emitSummary: settings.dedup_policy.emit_summary,
+      });
+
+      if (dedupRes.deduplicated) {
+        deliveries.push({
+          target: target.slug,
+          provider: target.provider,
+          outcome: "deduplicated",
+        });
+        ctx.waitUntil(
+          insertDelivery(env.DB, {
+            request_id: requestId,
+            project: payload.project,
+            target_slug: target.slug,
+            provider: target.provider,
+            level: payload.level,
+            auth_method: auth.method,
+            key_id: auth.keyId,
+            outcome: "deduplicated",
+            status_code: 200,
+            duration_ms: Date.now() - targetStarted,
+          }),
+        );
+        continue;
+      }
+    }
+
+    const sendRes = await sendViaProvider({ target, payload, silent, env });
+    const targetDuration = Date.now() - targetStarted;
+
+    if (sendRes.ok) {
+      deliveries.push({
+        target: target.slug,
+        provider: target.provider,
+        outcome: "sent",
+        message_id: parseMessageIdForResponse(sendRes.externalMessageId),
+        fallback_plain: sendRes.fallbackPlain,
+      });
+      ctx.waitUntil(
+        insertDelivery(env.DB, {
+          request_id: requestId,
+          project: payload.project,
+          target_slug: target.slug,
+          provider: target.provider,
+          level: payload.level,
+          auth_method: auth.method,
+          key_id: auth.keyId,
+          outcome: "sent",
+          status_code: 200,
+          external_message_id: sendRes.externalMessageId,
+          fallback_plain: sendRes.fallbackPlain,
+          duration_ms: targetDuration,
+        }),
+      );
+      continue;
+    }
+
+    if (sendRes.retryable && settings.retry_policy.enabled && settings.retry_policy.delays_seconds.length > 0) {
+      const queued = await enqueueRetryJob(env, {
+        requestId,
+        project: payload.project,
+        targetSlug: target.slug,
+        provider: target.provider,
+        targetConfig: target.config,
+        payload,
+        silent,
+        authMethod: auth.method,
+        keyId: auth.keyId,
+        delaysSeconds: settings.retry_policy.delays_seconds,
+      });
+
+      if (queued) {
+        deliveries.push({
+          target: target.slug,
+          provider: target.provider,
+          outcome: "retrying",
+          error: sendRes.errorCode,
+        });
+        ctx.waitUntil(
+          insertDelivery(env.DB, {
+            request_id: requestId,
+            project: payload.project,
+            target_slug: target.slug,
+            provider: target.provider,
+            level: payload.level,
+            auth_method: auth.method,
+            key_id: auth.keyId,
+            outcome: "retrying",
+            status_code: 202,
+            error_code: sendRes.errorCode,
+            duration_ms: targetDuration,
+          }),
+        );
+        continue;
+      }
+    }
+
+    deliveries.push({
+      target: target.slug,
+      provider: target.provider,
+      outcome: "failed",
+      error: sendRes.errorCode ?? "delivery_failed",
+    });
+    ctx.waitUntil(
+      insertDelivery(env.DB, {
+        request_id: requestId,
+        project: payload.project,
+        target_slug: target.slug,
+        provider: target.provider,
+        level: payload.level,
+        auth_method: auth.method,
+        key_id: auth.keyId,
+        outcome: "failed",
+        status_code: sendRes.statusCode,
+        error_code: sendRes.errorCode ?? "delivery_failed",
+        duration_ms: targetDuration,
+      }),
+    );
+  }
+
+  const primaryTarget = deliveries[0]?.target;
+  const logMeta = {
+    target: primaryTarget,
+    project: payload.project,
+    level: payload.level,
+    authMethod: auth.method,
+  };
+
+  if (deliveries.length === 1) {
+    const single = deliveries[0];
+    if (single.outcome === "sent") {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        {
+          ok: true,
+          message_id: single.message_id,
+          target: single.target,
+          provider: single.provider,
+          fallback_plain: single.fallback_plain ?? false,
+          deliveries,
+        },
+        logMeta,
+      );
+    }
+    if (single.outcome === "filtered") {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        { ok: true, filtered: true, target: single.target, deliveries },
+        logMeta,
+      );
+    }
+    if (single.outcome === "deduplicated") {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        { ok: true, deduplicated: true, target: single.target, deliveries },
+        logMeta,
+      );
+    }
+    if (single.outcome === "retrying") {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        202,
+        startedAt,
+        { ok: true, queued_for_retry: true, target: single.target, deliveries },
+        logMeta,
+      );
+    }
     return responseWithLog(
       requestId,
+      env,
       path,
-      200,
+      502,
       startedAt,
-      { ok: true, filtered: true },
       {
-        channel: payload.channel,
-        level: payload.level,
-        authMethod: authResult.value.method,
+        ok: false,
+        error: single.error ?? "delivery_failed",
+        code: 502,
+        deliveries,
       },
+      logMeta,
     );
   }
 
-  const telegramMessage = formatTelegramMessage(payload);
-  const telegramResult = await sendTelegramMessage(
-    env,
-    channelResult.value.chatId,
-    telegramMessage,
+  const allFailed = deliveries.every((d) => d.outcome === "failed");
+  if (allFailed) {
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      502,
+      startedAt,
+      {
+        ok: false,
+        error: deliveries[0]?.error ?? "delivery_failed",
+        code: 502,
+        deliveries,
+      },
+      logMeta,
+    );
+  }
+
+  const anyRetryingOnly = deliveries.every(
+    (d) => d.outcome === "retrying" || d.outcome === "failed",
   );
-
-  if (!telegramResult.ok) {
-    return responseWithLog(
-      requestId,
-      path,
-      telegramResult.code,
-      startedAt,
-      errorBody(telegramResult.error, telegramResult.code),
-      {
-        channel: payload.channel,
-        level: payload.level,
-        authMethod: authResult.value.method,
-      },
-    );
-  }
+  const status = anyRetryingOnly ? 202 : 200;
 
   return responseWithLog(
     requestId,
+    env,
     path,
-    200,
+    status,
     startedAt,
-    { ok: true, message_id: telegramResult.value.messageId },
     {
-      channel: payload.channel,
-      level: payload.level,
-      authMethod: authResult.value.method,
+      ok: true,
+      queued_for_retry: anyRetryingOnly ? true : undefined,
+      deliveries,
     },
+    logMeta,
   );
 }
 
-async function handleChannels(
+async function handleLegacyChannels(
   request: Request,
   env: AppEnv,
   requestId: string,
   path: string,
   startedAt: number,
 ): Promise<Response> {
-  const adminResult = verifyAdminRequest(request, env);
-
-  if (!adminResult.ok) {
+  const adminRes = await verifyAdminRequest(request, env);
+  if (!adminRes.ok) {
     return responseWithLog(
       requestId,
+      env,
       path,
-      adminResult.code,
+      adminRes.code,
       startedAt,
-      errorBody(adminResult.error, adminResult.code),
-      {
-        authMethod: "admin",
-      },
+      errorBody(adminRes.error, adminRes.code),
+      { authMethod: "admin" },
     );
   }
 
-  if (!isJsonRequest(request)) {
+  if (request.method === "GET") {
+    const listRes = await listTargets(env.DB);
+    if (!listRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        listRes.code,
+        startedAt,
+        errorBody(listRes.error, listRes.code),
+        { authMethod: "admin" },
+      );
+    }
     return responseWithLog(
       requestId,
+      env,
       path,
-      400,
+      200,
       startedAt,
-      errorBody("invalid_content_type", 400),
-      {
-        authMethod: "admin",
-      },
+      { ok: true, channels: listRes.value.map(sanitizeTargetForAdmin) },
+      { authMethod: "admin" },
     );
   }
 
-  const rawBody = await readRequestBody(request);
-
-  if (bodySizeBytes(rawBody) > REQUEST_BODY_LIMIT_BYTES) {
-    return responseWithLog(
-      requestId,
-      path,
-      413,
-      startedAt,
-      errorBody("payload_too_large", 413),
-      {
-        authMethod: "admin",
-      },
-    );
-  }
-
-  const parsed = parseJson(rawBody);
-
+  const parsed = await readAndParseAdminJson(request);
   if (!parsed.ok) {
     return responseWithLog(
       requestId,
+      env,
       path,
-      400,
+      parsed.code,
       startedAt,
-      errorBody("invalid_json", 400),
-      {
-        authMethod: "admin",
-      },
+      errorBody(parsed.error, parsed.code),
+      { authMethod: "admin" },
     );
   }
 
-  const commandResult = validateChannelCommand(parsed.value);
-
-  if (!commandResult.ok) {
+  const cmdRes = validateLegacyChannelCommand(parsed.value);
+  if (!cmdRes.ok) {
     return responseWithLog(
       requestId,
+      env,
       path,
-      commandResult.code,
+      cmdRes.code,
       startedAt,
-      errorBody(commandResult.error, commandResult.code),
-      {
-        authMethod: "admin",
-      },
+      errorBody(cmdRes.error, cmdRes.code),
+      { authMethod: "admin" },
     );
   }
 
-  const applied = await applyChannelCommand(env, commandResult.value);
-
-  if (!applied.ok) {
+  const cmd = cmdRes.value;
+  if (cmd.action === "delete") {
+    const delRes = await deleteTarget(env.DB, cmd.channel);
+    if (!delRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        delRes.code,
+        startedAt,
+        errorBody(delRes.error, delRes.code),
+        { target: cmd.channel, authMethod: "admin" },
+      );
+    }
     return responseWithLog(
       requestId,
+      env,
       path,
-      applied.code,
+      200,
       startedAt,
-      errorBody(applied.error, applied.code),
-      {
-        channel: commandResult.value.channel,
-        authMethod: "admin",
-      },
+      { ok: true, action: "delete", channel: cmd.channel },
+      { target: cmd.channel, authMethod: "admin" },
+    );
+  }
+
+  const upsertRes = await upsertTarget(env.DB, {
+    slug: cmd.channel,
+    name: cmd.name,
+    provider: "telegram",
+    config: { chat_id: cmd.chat_id, thread_id: cmd.thread_id },
+    allowed_levels: cmd.allowed_levels,
+    silent_levels: cmd.silent_levels,
+    default_dedup_ttl: cmd.default_dedup_ttl,
+    is_default: cmd.is_default,
+  });
+
+  if (!upsertRes.ok) {
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      upsertRes.code,
+      startedAt,
+      errorBody(upsertRes.error, upsertRes.code),
+      { target: cmd.channel, authMethod: "admin" },
     );
   }
 
   return responseWithLog(
     requestId,
+    env,
     path,
     200,
     startedAt,
-    {
-      ok: true,
-      action: applied.value.action,
-      channel: applied.value.channel,
-    },
-    {
-      channel: applied.value.channel,
-      authMethod: "admin",
-    },
+    { ok: true, action: "upsert", channel: cmd.channel },
+    { target: cmd.channel, authMethod: "admin" },
+  );
+}
+
+async function handleAdminApi(
+  request: Request,
+  env: AppEnv,
+  ctx: ExecutionContext,
+  requestId: string,
+  url: URL,
+  startedAt: number,
+): Promise<Response> {
+  const path = url.pathname;
+  const adminRes = await verifyAdminRequest(request, env);
+  if (!adminRes.ok) {
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      adminRes.code,
+      startedAt,
+      errorBody(adminRes.error, adminRes.code),
+      { authMethod: "admin" },
+    );
+  }
+
+  const method = request.method;
+  const subPath = path.slice("/v1/admin".length);
+
+  // 1. Overview
+  if (method === "GET" && subPath === "/overview") {
+    const statsRes = await getOverviewStats(env, currentVersion(env));
+    if (!statsRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        statsRes.code,
+        startedAt,
+        errorBody(statsRes.error, statsRes.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, ...statsRes.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  // 2. Targets CRUD + Test
+  if (subPath === "/targets" && method === "GET") {
+    const listRes = await listTargets(env.DB);
+    if (!listRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        listRes.code,
+        startedAt,
+        errorBody(listRes.error, listRes.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, items: listRes.value.map(sanitizeTargetForAdmin) },
+      { authMethod: "admin" },
+    );
+  }
+
+  if (subPath === "/targets" && method === "POST") {
+    const parsed = await readAndParseAdminJson(request);
+    if (!parsed.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        parsed.code,
+        startedAt,
+        errorBody(parsed.error, parsed.code),
+        { authMethod: "admin" },
+      );
+    }
+    const valid = validateTargetInput(parsed.value);
+    if (!valid.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        valid.code,
+        startedAt,
+        errorBody(valid.error, valid.code),
+        { authMethod: "admin" },
+      );
+    }
+    const saved = await upsertTarget(env.DB, valid.value);
+    if (!saved.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        saved.code,
+        startedAt,
+        errorBody(saved.error, saved.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, target: sanitizeTargetForAdmin(saved.value) },
+      { target: saved.value.slug, authMethod: "admin" },
+    );
+  }
+
+  const targetTestMatch = /^\/targets\/([^/]+)\/test$/.exec(subPath);
+  if (targetTestMatch && method === "POST") {
+    const slug = safeDecodeURIComponent(targetTestMatch[1]);
+    if (slug === null) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        400,
+        startedAt,
+        errorBody("invalid_path_param", 400),
+        { authMethod: "admin" },
+      );
+    }
+    const targetRes = await getTargetBySlug(env.DB, slug);
+    if (!targetRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        targetRes.code,
+        startedAt,
+        errorBody(targetRes.error, targetRes.code),
+        { authMethod: "admin" },
+      );
+    }
+    if (targetRes.value === null) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        404,
+        startedAt,
+        errorBody("target_not_found", 404),
+        { target: slug, authMethod: "admin" },
+      );
+    }
+
+    const target = targetRes.value;
+    const testPayload: NormalizedNotifyPayload = {
+      project: "notifyhub-console",
+      level: "success",
+      title: "NotifyHub 连通性测试",
+      message: `目标「${target.name}」(${target.slug}) 配置正常，已成功连通！`,
+      tags: ["test"],
+      metadata: {
+        target: target.slug,
+        provider: target.provider,
+        version: currentVersion(env),
+      },
+    };
+
+    const sendStarted = Date.now();
+    const sendRes = await sendViaProvider({ target, payload: testPayload, silent: false, env });
+    ctx.waitUntil(
+      insertDelivery(env.DB, {
+        request_id: requestId,
+        project: testPayload.project,
+        target_slug: target.slug,
+        provider: target.provider,
+        level: testPayload.level,
+        auth_method: "admin_test",
+        outcome: sendRes.ok ? "sent" : "failed",
+        status_code: sendRes.statusCode,
+        external_message_id: sendRes.externalMessageId,
+        fallback_plain: sendRes.fallbackPlain,
+        error_code: sendRes.errorCode,
+        duration_ms: Date.now() - sendStarted,
+      }),
+    );
+
+    if (!sendRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        502,
+        startedAt,
+        errorBody(sendRes.errorCode ?? "test_send_failed", 502),
+        { target: slug, authMethod: "admin" },
+      );
+    }
+
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      {
+        ok: true,
+        target: target.slug,
+        message_id: parseMessageIdForResponse(sendRes.externalMessageId),
+        fallback_plain: sendRes.fallbackPlain ?? false,
+      },
+      { target: slug, authMethod: "admin" },
+    );
+  }
+
+  const targetItemMatch = /^\/targets\/([^/]+)$/.exec(subPath);
+  if (targetItemMatch) {
+    const slug = safeDecodeURIComponent(targetItemMatch[1]);
+    if (slug === null) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        400,
+        startedAt,
+        errorBody("invalid_path_param", 400),
+        { authMethod: "admin" },
+      );
+    }
+    if (method === "PUT") {
+      const parsed = await readAndParseAdminJson(request);
+      if (!parsed.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          parsed.code,
+          startedAt,
+          errorBody(parsed.error, parsed.code),
+          { authMethod: "admin" },
+        );
+      }
+      const valid = validateTargetInput(parsed.value, slug);
+      if (!valid.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          valid.code,
+          startedAt,
+          errorBody(valid.error, valid.code),
+          { authMethod: "admin" },
+        );
+      }
+      const saved = await upsertTarget(env.DB, valid.value);
+      if (!saved.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          saved.code,
+          startedAt,
+          errorBody(saved.error, saved.code),
+          { authMethod: "admin" },
+        );
+      }
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        { ok: true, target: sanitizeTargetForAdmin(saved.value) },
+        { target: slug, authMethod: "admin" },
+      );
+    }
+
+    if (method === "DELETE") {
+      const delRes = await deleteTarget(env.DB, slug);
+      if (!delRes.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          delRes.code,
+          startedAt,
+          errorBody(delRes.error, delRes.code),
+          { authMethod: "admin" },
+        );
+      }
+      if (!delRes.value) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          404,
+          startedAt,
+          errorBody("target_not_found", 404),
+          { target: slug, authMethod: "admin" },
+        );
+      }
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        { ok: true, deleted: slug },
+        { target: slug, authMethod: "admin" },
+      );
+    }
+  }
+
+  // 3. API Keys CRUD
+  if (subPath === "/keys" && method === "GET") {
+    const listRes = await listApiKeys(env.DB);
+    if (!listRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        listRes.code,
+        startedAt,
+        errorBody(listRes.error, listRes.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, items: listRes.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  if (subPath === "/keys" && method === "POST") {
+    const parsed = await readAndParseAdminJson(request);
+    if (!parsed.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        parsed.code,
+        startedAt,
+        errorBody(parsed.error, parsed.code),
+        { authMethod: "admin" },
+      );
+    }
+    const valid = validateApiKeyCreateInput(parsed.value);
+    if (!valid.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        valid.code,
+        startedAt,
+        errorBody(valid.error, valid.code),
+        { authMethod: "admin" },
+      );
+    }
+    const material = await generateApiKeyMaterial();
+    const created = await createApiKey(env.DB, valid.value, material.prefix, material.hash);
+    if (!created.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        created.code,
+        startedAt,
+        errorBody(created.error, created.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      201,
+      startedAt,
+      {
+        ok: true,
+        key: created.value,
+        plaintext_key: material.plaintext,
+      },
+      { authMethod: "admin" },
+    );
+  }
+
+  const keyItemMatch = /^\/keys\/([^/]+)$/.exec(subPath);
+  if (keyItemMatch) {
+    const id = safeDecodeURIComponent(keyItemMatch[1]);
+    if (id === null) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        400,
+        startedAt,
+        errorBody("invalid_path_param", 400),
+        { authMethod: "admin" },
+      );
+    }
+    if (method === "PATCH") {
+      const parsed = await readAndParseAdminJson(request);
+      if (!parsed.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          parsed.code,
+          startedAt,
+          errorBody(parsed.error, parsed.code),
+          { authMethod: "admin" },
+        );
+      }
+      const valid = validateApiKeyUpdateInput(parsed.value);
+      if (!valid.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          valid.code,
+          startedAt,
+          errorBody(valid.error, valid.code),
+          { authMethod: "admin" },
+        );
+      }
+      const updated = await updateApiKey(env.DB, id, valid.value);
+      if (!updated.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          updated.code,
+          startedAt,
+          errorBody(updated.error, updated.code),
+          { authMethod: "admin" },
+        );
+      }
+      if (updated.value === null) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          404,
+          startedAt,
+          errorBody("key_not_found", 404),
+          { authMethod: "admin" },
+        );
+      }
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        { ok: true, key: updated.value },
+        { authMethod: "admin" },
+      );
+    }
+
+    if (method === "DELETE") {
+      const delRes = await deleteApiKey(env.DB, id);
+      if (!delRes.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          delRes.code,
+          startedAt,
+          errorBody(delRes.error, delRes.code),
+          { authMethod: "admin" },
+        );
+      }
+      if (!delRes.value) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          404,
+          startedAt,
+          errorBody("key_not_found", 404),
+          { authMethod: "admin" },
+        );
+      }
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        { ok: true, deleted: id },
+        { authMethod: "admin" },
+      );
+    }
+  }
+
+  // 4. Routing Rules CRUD
+  if (subPath === "/rules" && method === "GET") {
+    const res = await listRoutingRules(env.DB);
+    if (!res.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        res.code,
+        startedAt,
+        errorBody(res.error, res.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, items: res.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  if (subPath === "/rules" && method === "POST") {
+    const parsed = await readAndParseAdminJson(request);
+    if (!parsed.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        parsed.code,
+        startedAt,
+        errorBody(parsed.error, parsed.code),
+        { authMethod: "admin" },
+      );
+    }
+    const valid = validateRoutingRuleInput(parsed.value);
+    if (!valid.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        valid.code,
+        startedAt,
+        errorBody(valid.error, valid.code),
+        { authMethod: "admin" },
+      );
+    }
+    const created = await createRoutingRule(env.DB, valid.value);
+    if (!created.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        created.code,
+        startedAt,
+        errorBody(created.error, created.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      201,
+      startedAt,
+      { ok: true, rule: created.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  const ruleItemMatch = /^\/rules\/([^/]+)$/.exec(subPath);
+  if (ruleItemMatch) {
+    const id = safeDecodeURIComponent(ruleItemMatch[1]);
+    if (id === null) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        400,
+        startedAt,
+        errorBody("invalid_path_param", 400),
+        { authMethod: "admin" },
+      );
+    }
+    if (method === "PUT") {
+      const parsed = await readAndParseAdminJson(request);
+      if (!parsed.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          parsed.code,
+          startedAt,
+          errorBody(parsed.error, parsed.code),
+          { authMethod: "admin" },
+        );
+      }
+      const valid = validateRoutingRuleInput(parsed.value);
+      if (!valid.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          valid.code,
+          startedAt,
+          errorBody(valid.error, valid.code),
+          { authMethod: "admin" },
+        );
+      }
+      const updated = await updateRoutingRule(env.DB, id, valid.value);
+      if (!updated.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          updated.code,
+          startedAt,
+          errorBody(updated.error, updated.code),
+          { authMethod: "admin" },
+        );
+      }
+      if (updated.value === null) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          404,
+          startedAt,
+          errorBody("rule_not_found", 404),
+          { authMethod: "admin" },
+        );
+      }
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        { ok: true, rule: updated.value },
+        { authMethod: "admin" },
+      );
+    }
+
+    if (method === "DELETE") {
+      const delRes = await deleteRoutingRule(env.DB, id);
+      if (!delRes.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          delRes.code,
+          startedAt,
+          errorBody(delRes.error, delRes.code),
+          { authMethod: "admin" },
+        );
+      }
+      if (!delRes.value) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          404,
+          startedAt,
+          errorBody("rule_not_found", 404),
+          { authMethod: "admin" },
+        );
+      }
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        { ok: true, deleted: id },
+        { authMethod: "admin" },
+      );
+    }
+  }
+
+  // 5. Templates CRUD
+  if (subPath === "/templates" && method === "GET") {
+    const res = await listTemplates(env.DB);
+    if (!res.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        res.code,
+        startedAt,
+        errorBody(res.error, res.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, items: res.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  if (subPath === "/templates" && method === "POST") {
+    const parsed = await readAndParseAdminJson(request);
+    if (!parsed.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        parsed.code,
+        startedAt,
+        errorBody(parsed.error, parsed.code),
+        { authMethod: "admin" },
+      );
+    }
+    const valid = validateTemplateInput(parsed.value);
+    if (!valid.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        valid.code,
+        startedAt,
+        errorBody(valid.error, valid.code),
+        { authMethod: "admin" },
+      );
+    }
+    const saved = await upsertTemplate(env.DB, valid.value);
+    if (!saved.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        saved.code,
+        startedAt,
+        errorBody(saved.error, saved.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, template: saved.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  const tplItemMatch = /^\/templates\/([^/]+)$/.exec(subPath);
+  if (tplItemMatch) {
+    const slug = safeDecodeURIComponent(tplItemMatch[1]);
+    if (slug === null) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        400,
+        startedAt,
+        errorBody("invalid_path_param", 400),
+        { authMethod: "admin" },
+      );
+    }
+    if (method === "PUT") {
+      const parsed = await readAndParseAdminJson(request);
+      if (!parsed.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          parsed.code,
+          startedAt,
+          errorBody(parsed.error, parsed.code),
+          { authMethod: "admin" },
+        );
+      }
+      const valid = validateTemplateInput(parsed.value, slug);
+      if (!valid.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          valid.code,
+          startedAt,
+          errorBody(valid.error, valid.code),
+          { authMethod: "admin" },
+        );
+      }
+      const saved = await upsertTemplate(env.DB, valid.value);
+      if (!saved.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          saved.code,
+          startedAt,
+          errorBody(saved.error, saved.code),
+          { authMethod: "admin" },
+        );
+      }
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        { ok: true, template: saved.value },
+        { authMethod: "admin" },
+      );
+    }
+
+    if (method === "DELETE") {
+      const delRes = await deleteTemplate(env.DB, slug);
+      if (!delRes.ok) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          delRes.code,
+          startedAt,
+          errorBody(delRes.error, delRes.code),
+          { authMethod: "admin" },
+        );
+      }
+      if (!delRes.value) {
+        return responseWithLog(
+          requestId,
+          env,
+          path,
+          404,
+          startedAt,
+          errorBody("template_not_found", 404),
+          { authMethod: "admin" },
+        );
+      }
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        200,
+        startedAt,
+        { ok: true, deleted: slug },
+        { authMethod: "admin" },
+      );
+    }
+  }
+
+  // 6. Auto-discovered projects
+  if (subPath === "/projects" && method === "GET") {
+    const res = await listDiscoveredProjects(env.DB);
+    if (!res.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        res.code,
+        startedAt,
+        errorBody(res.error, res.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, items: res.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  // 7. Deliveries audit log
+  if (subPath === "/deliveries" && method === "GET") {
+    const queryRes = parseDeliveryQuery(url);
+    if (!queryRes.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        queryRes.code,
+        startedAt,
+        errorBody(queryRes.error, queryRes.code),
+        { authMethod: "admin" },
+      );
+    }
+    const res = await queryDeliveries(env.DB, queryRes.value);
+    if (!res.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        res.code,
+        startedAt,
+        errorBody(res.error, res.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, ...res.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  // 8. System Settings
+  if (subPath === "/settings" && method === "GET") {
+    const settings = await getSystemSettings(env.DB);
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, settings },
+      { authMethod: "admin" },
+    );
+  }
+
+  if (subPath === "/settings" && method === "PUT") {
+    const parsed = await readAndParseAdminJson(request);
+    if (!parsed.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        parsed.code,
+        startedAt,
+        errorBody(parsed.error, parsed.code),
+        { authMethod: "admin" },
+      );
+    }
+    const valid = validateSettingsPatch(parsed.value);
+    if (!valid.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        valid.code,
+        startedAt,
+        errorBody(valid.error, valid.code),
+        { authMethod: "admin" },
+      );
+    }
+    const saved = await updateSystemSettings(env.DB, valid.value);
+    if (!saved.ok) {
+      return responseWithLog(
+        requestId,
+        env,
+        path,
+        saved.code,
+        startedAt,
+        errorBody(saved.error, saved.code),
+        { authMethod: "admin" },
+      );
+    }
+    return responseWithLog(
+      requestId,
+      env,
+      path,
+      200,
+      startedAt,
+      { ok: true, settings: saved.value },
+      { authMethod: "admin" },
+    );
+  }
+
+  return responseWithLog(
+    requestId,
+    env,
+    path,
+    404,
+    startedAt,
+    errorBody("not_found", 404),
+    { authMethod: "admin" },
   );
 }
 
 function healthResponse(env: AppEnv): HealthResponse {
   return {
     status: "ok",
-    version: env.VERSION ?? "dev",
+    version: currentVersion(env),
+    api_version: API_VERSION,
+    schema_version: SCHEMA_VERSION,
   };
 }
 
 export default {
-  async fetch(request, env): Promise<Response> {
+  async fetch(request: Request, env: AppEnv, ctx: ExecutionContext): Promise<Response> {
     const requestId = crypto.randomUUID();
     const startedAt = Date.now();
     const url = new URL(request.url);
 
     try {
-      if (request.method === "GET" && url.pathname === "/health") {
-        return responseWithLog(
+      // Health check
+      if (request.method === "GET" && (url.pathname === "/health" || url.pathname === "/v1/health")) {
+        return responseWithLog(requestId, env, url.pathname, 200, startedAt, healthResponse(env));
+      }
+
+      // Built-in Web Console
+      if (request.method === "GET" && (url.pathname === "/admin" || url.pathname === "/admin/")) {
+        logRequest({
           requestId,
-          url.pathname,
-          200,
-          startedAt,
-          healthResponse(env),
-        );
+          path: url.pathname,
+          status: 200,
+          durationMs: Date.now() - startedAt,
+        });
+        return htmlResponse(renderAdminUiHtml(currentVersion(env)), requestId, env);
       }
 
-      if (request.method === "POST" && url.pathname === "/notify") {
-        return handleNotify(request, env, requestId, url.pathname, startedAt);
+      // Primary Notification Endpoints (v1 + legacy alias)
+      if (url.pathname === "/v1/notify" || url.pathname === "/notify") {
+        if (request.method !== "POST") {
+          return responseWithLog(
+            requestId,
+            env,
+            url.pathname,
+            405,
+            startedAt,
+            errorBody("method_not_allowed", 405),
+          );
+        }
+        return handleNotify(request, env, ctx, requestId, url, startedAt);
       }
 
-      if (request.method === "POST" && url.pathname === "/channels") {
-        return handleChannels(request, env, requestId, url.pathname, startedAt);
+      // Opt-in URL Quick Push (/v1/send/:key)
+      const urlPushMatch = /^\/v1\/send\/([^/]+)$/.exec(url.pathname);
+      if (urlPushMatch) {
+        if (request.method !== "GET" && request.method !== "POST") {
+          return responseWithLog(
+            requestId,
+            env,
+            "/v1/send/:key",
+            405,
+            startedAt,
+            errorBody("method_not_allowed", 405),
+          );
+        }
+        const rawKey = safeDecodeURIComponent(urlPushMatch[1]);
+        if (rawKey === null) {
+          return responseWithLog(
+            requestId,
+            env,
+            "/v1/send/:key",
+            401,
+            startedAt,
+            errorBody("invalid_token", 401),
+            { authMethod: "url_key" },
+          );
+        }
+        return handleNotify(request, env, ctx, requestId, url, startedAt, rawKey);
       }
 
-      const status = url.pathname === "/notify" || url.pathname === "/channels" ? 405 : 404;
-      const error = status === 405 ? "method_not_allowed" : "not_found";
+      // Legacy /channels Admin Compatibility Endpoint
+      if (url.pathname === "/channels") {
+        if (request.method !== "GET" && request.method !== "POST") {
+          return responseWithLog(
+            requestId,
+            env,
+            url.pathname,
+            405,
+            startedAt,
+            errorBody("method_not_allowed", 405),
+          );
+        }
+        return handleLegacyChannels(request, env, requestId, url.pathname, startedAt);
+      }
+
+      // v1 Admin API
+      if (url.pathname.startsWith("/v1/admin/")) {
+        return handleAdminApi(request, env, ctx, requestId, url, startedAt);
+      }
 
       return responseWithLog(
         requestId,
+        env,
         url.pathname,
-        status,
+        404,
         startedAt,
-        errorBody(error, status),
+        errorBody("not_found", 404),
       );
     } catch (error) {
       logUnhandledError(requestId, url.pathname, Date.now() - startedAt, error);
-      return jsonResponse(errorBody("internal_error", 500), 500, requestId);
+      return jsonResponse(errorBody("internal_error", 500), 500, requestId, env);
     }
   },
 } satisfies ExportedHandler<AppEnv>;

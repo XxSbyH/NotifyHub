@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.0.0] - 2026-12-30
 
 ### Added
-- **D1 强一致主库**：新增 `migrations/0001_init_v1.sql`，将 `targets`、`api_keys`、`routing_rules`、`templates`、`discovered_projects`、`settings`、`deliveries` 统一由 Cloudflare D1 管理。
+- **D1 强一致主库与运行时自动迁移**：新增 `migrations/0001_init_v1.sql` 与 `src/schema.ts` 幂等自动迁移引擎（冷启动首次请求自动初始化表结构与默认设置），将 `targets`、`api_keys`、`routing_rules`、`templates`、`discovered_projects`、`settings`、`deliveries` 统一由 Cloudflare D1 管理。
 - **SQLite Durable Object 实时状态引擎**（`NotifyStateDO`）：支持跨节点精准限流、管理员防爆破、告警去重折叠汇总（Alarm）、以及下游临时故障后台异步重试（Alarm）。
 - **三层解耦与零绑定直推**：新增全局默认目标、自动项目发现、`POST /v1/notify` 极简字段默认值、`text/plain` 管道直推、以及 Key 级可选开关 `GET/POST /v1/send/:key` URL 快捷推。
 - **智能路由、免打扰与消息模板**：支持按项目/通配前缀/级别/标签分流与多目标扇出、夜间免打扰时段（Quiet Hours）、安全 `{{var|default}}` 模板引擎。

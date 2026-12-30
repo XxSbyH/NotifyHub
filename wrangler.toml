@@ -4,11 +4,23 @@ compatibility_date = "2026-05-06"
 workers_dev = true
 
 [vars]
-VERSION = "0.1.0"
+VERSION = "1.0.0"
 
 [secrets]
 required = ["BOT_TOKEN", "MASTER_SECRET", "MASTER_TOKEN"]
 
-[[kv_namespaces]]
-binding = "NOTIFY_KV"
-id = "9e20cb83ac1c431f878e62efbd5d9a40"
+# 部署前请执行 `npx wrangler d1 create notify-hub-db`，并将生成的 database_id 填入下方
+[[d1_databases]]
+binding = "DB"
+database_name = "notify-hub-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# SQLite-backed Durable Object（支持 Cloudflare Workers Free Plan）
+[[durable_objects.bindings]]
+name = "NOTIFY_STATE"
+class_name = "NotifyStateDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NotifyStateDO"]
